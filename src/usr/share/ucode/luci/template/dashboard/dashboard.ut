@@ -1,26 +1,7 @@
 {% include('header') %}
 <meta charset="utf-8" />
 <link rel="stylesheet" href="/luci-static/resources/view/dashboard/dashboard.css" />
-<script>
-var DASHBOARD_SID = "{{ ctx.authsession }}";
-function ubusCall(obj, method, params) {
-  return fetch("/ubus", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0", id: 1,
-      method: "call",
-      params: [DASHBOARD_SID, obj, method, params || {}]
-    })
-  }).then(function(r) { return r.json(); }).then(function(res) {
-    if (res.result && res.result[0] === 0) return res.result[1];
-    var msg = (res.error && res.error.message) || "ubus call failed";
-    var err = new Error(msg);
-    err.transient = (msg === "Object not found" || msg === "Timeout" || msg === "Connection failed" || msg === "Permission denied");
-    throw err;
-  });
-}
-</script>
+
 {%
 import { readfile } from 'fs';
 let svg = readfile("/www/luci-static/resources/icons/dashboard_icons.svg");
@@ -205,7 +186,7 @@ if (svg) print(svg);
                     <svg class="icon icon-external-link-alt"><use href="#icon-external-link-alt"/></svg> Changelog
                   </a>
                   <a
-                    class="csp_update_btn csp_update_btn_upgrade"
+                    class="csp_update_btn csp_update_btn_upgrade hidden"
                     id="update_upgrade_btn"
                     href="https://github.com/OppsError404/luci-app-dashboard"
                     target="_blank"
@@ -691,6 +672,17 @@ if (svg) print(svg);
 
   <script src="/luci-static/resources/view/dashboard/chart.min.js"></script>
 
-  <script src="/luci-static/resources/view/dashboard/dashboard.js"></script>
+  <script>
+    L.require('view.dashboard.dashboard').then(function(dashboard) {
+      return dashboard.start();
+    }).catch(function(error) {
+      var banner = document.getElementById('error_banner');
+      if (banner) {
+        banner.textContent = 'Dashboard failed to load: ' + error.message;
+        banner.style.display = 'block';
+      }
+      console.error(error);
+    });
+  </script>
 {% include('footer') %}
 </div>

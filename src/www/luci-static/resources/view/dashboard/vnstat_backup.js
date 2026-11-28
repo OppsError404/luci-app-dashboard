@@ -1,416 +1,539 @@
-var backupExists = false;
-var tmpFreeKb = 0;
-var flashFreeKb = 0;
+'use strict';
+'require baseclass';
+'require rpc';
+'require poll';
+'require request';
 
-function fmtSize(kb) {
-  if (kb >= 1073741824) return (kb / 1073741824).toFixed(2) + ' TB';
-  if (kb >= 1048576)    return (kb / 1048576).toFixed(2) + ' GB';
-  if (kb >= 1024)       return (kb / 1024).toFixed(2) + ' MB';
-  return kb + ' KB';
+/* Upload transfers only to a server-owned stage. Import publishes the flash
+ * backup; replacing the live database is a separate, confirmed Load action. */
+function errorMessage(error) {
+  if (typeof error === 'string') return error;
+  if (error && typeof error.message === 'string') return error.message;
+  if (error && error.error) return errorMessage(error.error);
+  return error && error.code ? String(error.code) : 'Unknown error';
 }
 
-function showResult(el, ok, msg) {
-  el.className = 'result-banner ' + (ok ? 'ok' : 'err');
-  el.innerHTML = (ok ? '&#10003;&nbsp;' : '&#10007;&nbsp;') + msg;
-  el.style.display = 'block';
-}
-
-/* a stat pill in the strip at the top of the page */
-function setStat(el, cls, text) {
-  if (!el) return;
-  el.className = 'sp-val' + (cls ? ' ' + cls : '');
-  el.textContent = text;
-}
-
-/* the load and the restore button, they always get enabled together */
-function enableRestoreButtons() {
-  [['irs_btn', 'Load'], ['irs_btn_2', 'Restore']].forEach(function (p) {
-    var el = document.getElementById(p[0]);
-    if (el) { el.disabled = false; el.classList.remove('disabled'); el.textContent = p[1]; }
-  });
-}
-
-function setBtnLoading(btn, loading) {
-  if (loading) {
-    btn._orig    = btn.innerHTML;
-    btn.innerHTML = '<span class="spin"></span>&nbsp;Working&hellip;';
-    btn.disabled = true;
-    btn.classList.add('disabled');
-  } else {
-    btn.innerHTML = btn._orig || btn.innerHTML;
-    btn.disabled  = false;
-    btn.classList.remove('disabled');
+function checkedReply(reply) {
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+    throw new Error('dashboard returned an invalid RPC response');
   }
+  return reply;
 }
 
-function clearUpload() {
-  var fi = document.getElementById('upload_file');
-  if (fi) {
-    fi.value = '';
-    onFileSelect();
-  }
+function declareCall(method, params) {
+  return rpc.declare({ object: 'dashboard', method: method, params: params,
+    reject: true, nobatch: true, filter: checkedReply });
 }
 
-function onFileSelect() {
-  var fi = document.getElementById('upload_file');
-  var cl = document.getElementById('upload_clear');
-  var ub = document.getElementById('upload_btn');
-  var rs = document.getElementById('irs_btn_2');
-  var res = document.getElementById('upload_result');
-  var hasFile = (fi.files && fi.files[0]);
-  
-  ub.disabled = true;
-  ub.classList.add('disabled');
-  res.style.display = 'none';
-  if (rs) {
-    rs.disabled = true;
-    rs.classList.add('disabled');
+const api = {
+  info: declareCall('vnstat_info', []),
+  backup: declareCall('vnstat_backup', []),
+  restore: declareCall('vnstat_restore', ['source', 'token']),
+  setSettings: declareCall('set_settings', ['key', 'val']),
+};
+
+function knownFailure(message) {
+  const error = new Error(errorMessage(message));
+  error.definite = !(message && message.uncertain === true);
+  error.supported = message && message.supported;
+  return error;
+}
+
+function checkedOutcome(reply) {
+  checkedReply(reply);
+  if (typeof reply.ok !== 'boolean' || (reply.ok && (reply.error || reply.uncertain === true)) ||
+      (reply.uncertain != null && typeof reply.uncertain !== 'boolean') ||
+      (reply.pending != null && typeof reply.pending !== 'boolean')) {
+    throw new Error('dashboard returned an invalid operation response');
   }
+  if (!reply.ok) throw knownFailure(reply);
+  return reply;
+}
 
-  if (cl) cl.style.display = hasFile ? 'block' : 'none';
-
-  if (!hasFile) return;
-
-  var file = fi.files[0];
-  if (!file.name.match(/\.gz$/i)) {
-    showResult(res, false, 'File must have .gz extension.');
-    return;
-  }
-
-  var file_kb    = Math.ceil(file.size / 1024);
-  var ok_tmp   = (file_kb <= tmpFreeKb);
-  var ok_flash = (file_kb <= flashFreeKb);
-
-  if (!ok_tmp || !ok_flash) {
-    var err = "<b>Storage Warning:</b> Not enough space to process this file.<br>";
-    if (!ok_tmp)   err += "&nbsp;&bull; /tmp (RAM) needs " + file_kb + " KB, but only has " + tmpFreeKb + " KB.<br>";
-    if (!ok_flash) err += "&nbsp;&bull; Flash storage needs " + file_kb + " KB, but only has " + flashFreeKb + " KB.";
-    showResult(res, false, err);
-    return;
-  }
-
-  var reader = new FileReader();
-  reader.onload = function(e) {
-    var bytes = new Uint8Array(e.target.result);
-    if (bytes.length >= 2 && bytes[0] === 0x1F && bytes[1] === 0x8B) {
-      ub.disabled = false;
-      ub.classList.remove('disabled');
-    } else {
-      showResult(res, false, 'Invalid file: Not a valid GZIP archive.');
-    }
+function initializeBackup(view) {
+  let backupExists = false;
+  let tmpFreeKb = 0;
+  let flashFreeKb = 0;
+  let dbPath = '/tmp/lib/vnstat/vnstat.db';
+  let infoReady = false;
+  let infoPromise = null;
+  let actionPromise = null;
+  let operationWaiter = null;
+  let serverBusy = false;
+  let mutationsUnsupported = false;
+  let uploadSupported = false;
+  let mutationUncertain = false;
+  let disposed = false;
+  let fileGeneration = 0;
+  let fileReady = false;
+  let imported = false;
+  let activeReader = null;
+  let uploadXHR = null;
+  let modalAction = null;
+  const cleanup = [];
+  const byId = (id) => document.getElementById(id);
+  const listen = (target, type, callback) => {
+    target.addEventListener(type, callback);
+    cleanup.push(() => target.removeEventListener(type, callback));
   };
-  reader.onerror = function() {
-    showResult(res, false, 'Error reading file header.');
-  };
-  reader.readAsArrayBuffer(file.slice(0, 2));
-}
 
-function updateStats(data, type) {
-  if (!data.ok) return;
-  if (type === 'backup') {
-    backupExists = true;
-    var st = document.getElementById('ss_backup_state');
-    var sz = document.getElementById('ss_backup_size');
-    var ts = document.getElementById('ss_last_bk');
-    var tr = document.getElementById('ss_last_bk_trig');
-    var cs = document.getElementById('cm_size');
-    var cm = document.getElementById('cm_mtime');
-    setStat(st, 'ok', '\u2713 Found');
-    if (sz && data.size_kb) sz.textContent = data.size_kb + ' KB';
-    if (ts && data.mtime)   ts.textContent = data.mtime;
-    if (tr) tr.textContent = 'via ' + (data.trigger || 'manual');
-    if (cs && data.size_kb) cs.textContent = data.size_kb + ' KB';
-    if (cm && data.mtime)   cm.textContent = data.mtime;
-    enableRestoreButtons();
-    refreshDownloadLink();
-  } else {
-    var rs = document.getElementById('ss_last_rs');
-    var rt = document.getElementById('ss_last_rs_trig');
-    if (rs && data.ts) rs.textContent = data.ts;
-    if (rt) rt.textContent = 'via ' + (data.trigger || 'manual');
+  function fmtSize(kb) {
+    if (kb >= 1073741824) return (kb / 1073741824).toFixed(2) + ' TB';
+    if (kb >= 1048576) return (kb / 1048576).toFixed(2) + ' GB';
+    if (kb >= 1024) return (kb / 1024).toFixed(2) + ' MB';
+    return kb + ' KB';
   }
-}
 
-function refreshDownloadLink() {
-  var actions = document.getElementById('download_actions');
-  var meta = document.getElementById('download_meta');
-  if (backupExists) {
-    actions.innerHTML = '<a class="btn blue" href="/cgi-bin/cgi-download?sid=' + encodeURIComponent(DASHBOARD_SID) + '&path=/etc/vnstat/backup/vnstat.db.gz&filename=vnstat.db.gz">Download</a>';
-    meta.style.display = '';
-  } else {
-    actions.innerHTML = '<a class="btn blue disabled">No backup available</a>';
-    meta.style.display = 'none';
+  function showResult(el, ok, message) {
+    if (!el) return;
+    el.className = 'result-banner ' + (ok ? 'ok' : 'err');
+    el.textContent = (ok ? '\u2713 ' : '\u2717 ') + errorMessage(message);
+    el.style.display = 'block';
   }
-}
 
-function showVnbkModal(title, msg, onConfirm) {
-  var ovl = document.getElementById('vnbk_modal_ovl');
-  var cb = document.getElementById('vnbk_modal_confirm');
-  document.getElementById('vnbk_modal_title').innerText = title;
-  document.getElementById('vnbk_modal_msg').innerText = msg;
-  ovl.classList.add('show');
-  cb.onclick = function() {
-    hideVnbkModal();
-    onConfirm();
-  };
-}
+  function showPending(el, message) {
+    if (!el) return;
+    el.className = 'result-banner';
+    el.textContent = message;
+    el.style.display = 'block';
+  }
 
-function hideVnbkModal() {
-  document.getElementById('vnbk_modal_ovl').classList.remove('show');
-}
+  function setStat(el, cls, text) {
+    if (!el) return;
+    el.className = 'sp-val' + (cls ? ' ' + cls : '');
+    el.textContent = text;
+  }
 
-function doAction(type, btnId, resId) {
-  if (type === 'restore') {
-    var title = (btnId === 'irs_btn') ? "Load Database Backup" : "Confirm Database Restore";
-    var msg = (btnId === 'irs_btn') 
-      ? "This operation will stop the vnStat service and replace the current live traffic data in /tmp with the backup from flash. Any unsaved data in the current session will be lost."
-      : "This operation will stop the vnStat service and replace the current live traffic data in /tmp with the new database. Any unsaved data in the current session will be lost.";
-    
-    if (btnId === 'irs_btn_2' && backupExists) {
-      title = "Overwrite Existing Backup";
-      msg = "A database backup already exists in flash storage. Restoring the new file will overwrite the existing backup and replace your current live traffic data in /tmp.";
-    }
-    
-    showVnbkModal(title, msg, function() {
-      executeAction(type, btnId, resId);
+  function blocked() {
+    return disposed || !infoReady || mutationsUnsupported || mutationUncertain || !!actionPromise || serverBusy;
+  }
+
+  function updateButtons() {
+    const busy = !!actionPromise || serverBusy;
+    const disabled = blocked();
+    [['ibk_btn', disabled], ['irs_btn', !backupExists || disabled],
+      ['upload_btn', !fileReady || !uploadSupported || disabled],
+      ['irs_btn_2', !imported || !backupExists || disabled],
+      ['upload_file', disabled || !uploadSupported], ['upload_clear', disabled || !uploadSupported]].forEach(([id, off]) => {
+      const button = byId(id);
+      if (!button) return;
+      button.disabled = off;
+      button.classList.toggle('disabled', off);
+      button.title = mutationUncertain ? 'Completion is not confirmed. Do not repeat the operation.'
+        : mutationsUnsupported ? 'Native database backup and restore are unavailable on this backend.'
+        : (id === 'upload_btn' || id === 'upload_file') && !uploadSupported ? 'Upload is unavailable on this backend.' : '';
     });
-  } else {
-    executeAction(type, btnId, resId);
+    const toggle = byId('ab_toggle');
+    if (toggle) {
+      toggle.classList.toggle('busy', busy);
+      toggle.classList.toggle('loading', busy);
+      toggle.setAttribute('aria-disabled', String(disabled));
+      toggle.title = mutationUncertain ? 'Completion is not confirmed. Do not repeat the operation.'
+        : mutationsUnsupported ? 'Scheduled backups are unavailable on this backend.' : '';
+    }
   }
-}
 
-function executeAction(type, btnId, resId) {
-  var isBackup = (type === 'backup');
-  var btn    = document.getElementById(btnId);
-  var result = document.getElementById(resId);
+  function setBtnLoading(btn, loading) {
+    if (!btn) return;
+    if (loading) {
+      btn._orig = btn.innerHTML;
+      btn.innerHTML = '<span class="spin"></span>&nbsp;Working&hellip;';
+    } else {
+      btn.innerHTML = btn._orig || btn.innerHTML;
+    }
+    btn.disabled = loading;
+    btn.classList.toggle('disabled', loading);
+  }
 
-  result.style.display = 'none';
-  setBtnLoading(btn, true);
+  function applyTheme() {
+    let stored;
+    try { stored = localStorage.getItem('__custom_theme'); } catch (_) {}
+    const mode = stored === 'light' || stored === 'dark' ? stored
+      : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    const container = byId('vnbk');
+    container.classList.remove('theme-light', 'theme-dark');
+    container.classList.add('theme-' + mode);
+  }
 
-  var method = isBackup ? 'vnstat_backup' : 'vnstat_restore';
-  ubusCall('dashboard', method)
-    .then(function(d) {
-      setBtnLoading(btn, false);
-      if (d.ok) {
-        var msg = d.message;
-        if (d.size_kb) msg += '&nbsp;&middot;&nbsp;' + d.size_kb + ' KB';
-        if (d.mtime)   msg += '&nbsp;&middot;&nbsp;' + d.mtime;
-        if (d.ts)      msg += '&nbsp;&middot;&nbsp;' + d.ts;
-        showResult(result, true, msg);
-        updateStats(d, type);
-        
-        if (type === 'restore') {
-          if (d.size_kb) updateStats(d, 'backup');
-          var fi = document.getElementById('upload_file');
-          if (fi) {
-            fi.value = '';
-            onFileSelect();
+  function applyAutoBackupState(on, interval) {
+    const toggle = byId('ab_toggle');
+    if (!toggle) return;
+    toggle.classList.toggle('on', !!on);
+    toggle.setAttribute('aria-checked', String(!!on));
+    byId('ab_toggle_wrap').classList.toggle('on', !!on);
+    byId('ab_toggle_label').textContent = on ? 'Auto backup on' : 'Auto backup off';
+    byId('ab_toggle_interval').textContent = on ? (interval || 'every 12h') : 'Off';
+    byId('ab_toggle_sub').style.display = on ? '' : 'none';
+  }
+
+  function refreshDownloadLink() {
+    const actions = byId('download_actions');
+    const meta = byId('download_meta');
+    meta.style.display = backupExists ? '' : 'none';
+    if (!backupExists) {
+      actions.innerHTML = '<a class="btn blue disabled">No backup available</a>';
+      return;
+    }
+    if (actions.querySelector('form')) return;
+    // Native streaming form POST: never put a SID in the URL or buffer a
+    // database download in JavaScript.
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = (L.env.cgi_base || '/cgi-bin') + '/cgi-download';
+    const fields = { sessionid: rpc.getSessionID(), path: '/etc/vnstat/backup/vnstat.db.gz',
+      filename: 'vnstat.db.gz', mimetype: 'application/gzip' };
+    Object.keys(fields).forEach((name) => {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = fields[name];
+      form.appendChild(input);
+    });
+    listen(form, 'submit', () => { form.elements.sessionid.value = rpc.getSessionID(); });
+    const button = document.createElement('button');
+    button.type = 'submit';
+    button.className = 'btn blue';
+    button.textContent = 'Download';
+    form.appendChild(button);
+    actions.replaceChildren(form);
+  }
+
+  function onFileSelect() {
+    const generation = ++fileGeneration;
+    if (activeReader) activeReader.abort();
+    activeReader = null;
+    fileReady = false;
+    imported = false;
+    const input = byId('upload_file');
+    const file = input.files && input.files[0];
+    byId('upload_clear').style.display = file ? 'block' : 'none';
+    byId('upload_result').style.display = 'none';
+    updateButtons();
+    if (!file) return;
+    if (!/\.gz$/i.test(file.name)) {
+      showResult(byId('upload_result'), false, 'File must have .gz extension.');
+      return;
+    }
+    const fileKb = Math.ceil(file.size / 1024);
+    if (fileKb > tmpFreeKb || fileKb > flashFreeKb) {
+      showResult(byId('upload_result'), false, 'Storage Warning: Not enough space to process this file.');
+      return;
+    }
+    const reader = activeReader = new FileReader();
+    reader.onload = (event) => {
+      if (disposed || generation !== fileGeneration || input.files[0] !== file) return;
+      activeReader = null;
+      const bytes = new Uint8Array(event.target.result);
+      fileReady = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+      if (!fileReady) showResult(byId('upload_result'), false, 'Invalid file: Not a valid GZIP archive.');
+      // Two magic bytes are advisory, never server database validation.
+      updateButtons();
+    };
+    reader.onerror = () => {
+      if (!disposed && generation === fileGeneration) {
+        activeReader = null;
+        showResult(byId('upload_result'), false, 'Error reading file header.');
+        updateButtons();
+      }
+    };
+    reader.readAsArrayBuffer(file.slice(0, 2));
+  }
+
+  function hideModal() {
+    byId('vnbk_modal_ovl').classList.remove('show');
+    modalAction = null;
+  }
+
+  function completeOperation(reply, result) {
+    if (disposed) throw knownFailure('Backup page stopped.');
+    checkedOutcome(reply);
+    if (reply.pending !== true) return Promise.resolve(reply);
+    if (typeof reply.operation_id !== 'string' || !reply.operation_id) {
+      throw new Error('Pending operation has no valid operation ID');
+    }
+    showPending(result, 'Working… Waiting for confirmed server completion.');
+    const completion = new Promise((resolve, reject) => {
+      operationWaiter = { id: reply.operation_id, result, resolve, reject };
+    });
+    // The regular LuCI poll callback must continue reading info while this
+    // action waits. It returns only its actual info RPC, not this waiter.
+    updatePage();
+    return completion.then(checkedOutcome);
+  }
+
+  function runMutation(buttonId, resultId, task, onSuccess) {
+    if (blocked()) return Promise.resolve();
+    const button = byId(buttonId);
+    const result = byId(resultId);
+    result.style.display = 'none';
+    setBtnLoading(button, true);
+    actionPromise = Promise.resolve().then(() => {
+      if (disposed) throw knownFailure('Backup page stopped.');
+      return task();
+    }).then((reply) => {
+      if (disposed) return;
+      checkedOutcome(reply);
+      if (onSuccess && onSuccess(reply) === false) return;
+      const metadata = [reply.message, reply.size_kb != null ? reply.size_kb + ' KB' : '', reply.mtime, reply.ts].filter(Boolean);
+      showResult(result, true, metadata.join(' · ') || 'Completed');
+    }).catch((error) => {
+      if (disposed) return;
+      if (error.supported === false) {
+        if (buttonId === 'upload_btn') uploadSupported = false;
+        else mutationsUnsupported = true;
+      }
+      if (!error.definite) mutationUncertain = true;
+      showResult(result, false, error.definite ? error
+        : 'Completion not confirmed. Do not repeat the operation. ' + errorMessage(error));
+    }).finally(() => {
+      actionPromise = null;
+      if (!disposed) {
+        setBtnLoading(button, false);
+        updateButtons();
+      }
+    });
+    updateButtons();
+    return actionPromise.then(() => updatePage());
+  }
+
+  function doAction(type, buttonId, resultId) {
+    if (blocked()) return;
+    if (type === 'restore') {
+      if (!backupExists || (buttonId === 'irs_btn_2' && !imported)) return;
+      byId('vnbk_modal_title').textContent = 'Load Database Backup';
+      byId('vnbk_modal_msg').textContent = 'This operation will stop the vnStat service and replace the current live traffic database at ' + dbPath + ' with the backup from flash. Any unsaved traffic data will be lost.';
+      modalAction = () => executeAction(type, buttonId, resultId);
+      byId('vnbk_modal_ovl').classList.add('show');
+      return;
+    }
+    return executeAction(type, buttonId, resultId);
+  }
+
+  function executeAction(type, buttonId, resultId) {
+    if (type === 'restore' && (!backupExists || (buttonId === 'irs_btn_2' && !imported))) return Promise.resolve();
+    return runMutation(buttonId, resultId, () =>
+      (type === 'backup' ? api.backup() : api.restore('backup', ''))
+        .then((reply) => completeOperation(reply, byId(resultId))));
+  }
+
+  function uploadFile() {
+    if (blocked() || !uploadSupported || !fileReady) return;
+    const input = byId('upload_file');
+    const file = input.files && input.files[0];
+    if (!file) return;
+    const generation = fileGeneration;
+    const selected = () => !disposed && generation === fileGeneration && input.files[0] === file;
+    const requireSelected = () => { if (!selected()) throw knownFailure('File selection changed; import was not continued.'); };
+    imported = false;
+    return runMutation('upload_btn', 'upload_result', async () => {
+      requireSelected();
+      const stage = checkedOutcome(await api.restore('prepare_upload', ''));
+      requireSelected();
+      if (stage.pending === true || typeof stage.upload_path !== 'string' || !stage.upload_path.startsWith('/') ||
+          /[\x00-\x1f\x7f]/.test(stage.upload_path) || typeof stage.token !== 'string' || !stage.token ||
+          !Number.isSafeInteger(stage.limit_bytes) || stage.limit_bytes <= 0) {
+        throw new Error('Invalid server-owned upload staging response');
+      }
+      if (file.size > stage.limit_bytes) throw knownFailure('File exceeds the server upload size limit.');
+      const data = new FormData();
+      data.append('sessionid', rpc.getSessionID());
+      data.append('filename', stage.upload_path);
+      data.append('filedata', file);
+      showPending(byId('upload_result'), 'Transferring file… The live database is unchanged.');
+      const response = await request.post((L.env.cgi_base || '/cgi-bin') + '/cgi-upload', (xhr) => {
+        requireSelected();
+        uploadXHR = xhr;
+        return data;
+      }, { credentials: true, nobatch: true, cache: true, timeout: 0 }).finally(() => { uploadXHR = null; });
+      requireSelected();
+      let transfer;
+      try { transfer = response.json(); } catch (_) {
+        throw new Error('Invalid upload transfer acknowledgement; import was not requested.');
+      }
+      if (!response.ok || response.status !== 200) {
+        throw knownFailure(transfer && transfer.message || 'Upload failed with HTTP status ' + response.status);
+      }
+      if (transfer && transfer.failure) throw knownFailure(transfer.message || 'Upload transfer failed.');
+      if (!transfer || !Number.isSafeInteger(transfer.size) || transfer.size !== file.size ||
+          typeof transfer.checksum !== 'string' || !/^[a-f0-9]{32}$/i.test(transfer.checksum) ||
+          typeof transfer.sha256sum !== 'string' || !/^[a-f0-9]{64}$/i.test(transfer.sha256sum)) {
+        throw new Error('Invalid upload transfer acknowledgement; import was not requested.');
+      }
+      // CGI metadata acknowledges transfer only. Backend import performs gzip
+      // and vnStat compatibility checks, then publishes the persistent backup.
+      showPending(byId('upload_result'), 'Transfer complete. Importing backup… The live database is unchanged.');
+      const reply = await completeOperation(await api.restore('import', stage.token), byId('upload_result'));
+      requireSelected();
+      return reply;
+    }, () => {
+      if (!selected()) return false;
+      imported = true;
+      return true;
+    });
+  }
+
+  function toggleAutoBackup() {
+    if (blocked()) return;
+    const on = byId('ab_toggle').classList.contains('on');
+    const interval = byId('ab_toggle_interval').textContent;
+    applyAutoBackupState(!on, interval);
+    actionPromise = api.setSettings('vnstat_db', on ? '0' : '1').then(checkedOutcome).catch((error) => {
+      if (disposed) return;
+      applyAutoBackupState(on, interval);
+      if (!error.definite) mutationUncertain = true;
+      showResult(byId('vnbk_status'), false, error.definite ? error
+        : 'Completion not confirmed. Do not repeat the operation. ' + errorMessage(error));
+    }).finally(() => {
+      actionPromise = null;
+      if (!disposed) updateButtons();
+    });
+    updateButtons();
+    return actionPromise.then(() => updatePage());
+  }
+
+  function updatePage() {
+    if (disposed || (actionPromise && !operationWaiter)) return Promise.resolve();
+    if (infoPromise) return infoPromise;
+    infoPromise = api.info().then((info) => {
+      if (disposed) return;
+      if (info.ok === false || info.error) throw new Error(errorMessage(info));
+      tmpFreeKb = parseInt(info.tmp_free_kb) || 0;
+      flashFreeKb = parseInt(info.flash_free_kb) || 0;
+      if (typeof info.db_path === 'string' && info.db_path.startsWith('/')) dbPath = info.db_path;
+      infoReady = true;
+      byId('tmp_free_kb').textContent = fmtSize(tmpFreeKb);
+      byId('flash_free_kb').textContent = fmtSize(flashFreeKb);
+      applyAutoBackupState(info.auto_enabled, info.auto_interval);
+      backupExists = info.backup_exists === true;
+      mutationsUnsupported = info.operations_supported === false || info.supported === false;
+      uploadSupported = info.upload_supported === true;
+      serverBusy = !!info.operation && info.operation.state === 'running';
+      const backupState = byId('ss_backup_state');
+      const backupSize = byId('ss_backup_size');
+      if (backupExists) {
+        setStat(backupState, 'ok', '\u2713 Found');
+        backupSize.textContent = info.backup_size_kb + ' KB';
+        byId('cm_mtime').textContent = info.backup_mtime || '—';
+        byId('cm_size').textContent = info.backup_size_kb + ' KB';
+      } else {
+        setStat(backupState, 'miss', '\u2717 Missing');
+        backupSize.textContent = '—';
+      }
+      setStat(byId('ss_db_state'), info.db_exists ? 'ok' : 'miss', info.db_exists ? '\u2713 Present' : '\u2717 Absent');
+      byId('ss_db_size').textContent = info.db_exists ? info.db_size_kb + ' KB' : '—';
+      byId('ss_db_state').title = dbPath;
+      setStat(byId('ss_last_bk'), info.last_backup_ts || info.backup_mtime ? '' : 'dim', info.last_backup_ts || info.backup_mtime || 'never');
+      byId('ss_last_bk_trig').textContent = info.last_backup_ts ? 'via ' + (info.last_backup_trigger || '—') : '—';
+      setStat(byId('ss_last_rs'), info.last_restore_ts ? '' : 'dim', info.last_restore_ts || 'never');
+      byId('ss_last_rs_trig').textContent = info.last_restore_ts ? 'via ' + (info.last_restore_trigger || '—') : '—';
+      if (!actionPromise) byId('irs_btn').textContent = backupExists ? 'Load' : 'No backup found';
+      refreshDownloadLink();
+      updateButtons();
+      const status = byId('vnbk_status');
+      if (status.dataset.transportError === '1') {
+        status.style.display = 'none';
+        delete status.dataset.transportError;
+      }
+      if (mutationsUnsupported && status.style.display !== 'block') {
+        showResult(status, false, 'Native database backup and restore are unavailable on this backend.');
+      }
+      if (operationWaiter) {
+        const waiter = operationWaiter;
+        const operation = info.operation;
+        if (operation && operation.id === waiter.id && operation.state === 'done') {
+          checkedReply(operation.result);
+          if (typeof operation.result.ok !== 'boolean' || operation.result.pending === true ||
+              (operation.result.pending != null && typeof operation.result.pending !== 'boolean') ||
+              (operation.result.uncertain != null && typeof operation.result.uncertain !== 'boolean') ||
+              (operation.result.ok && (operation.result.error || operation.result.uncertain === true))) {
+            throw new Error('Invalid terminal operation result; completion is not confirmed.');
           }
-        }
-      } else {
-        showResult(result, false, d.error || 'Unknown error');
-      }
-    })
-    .catch(function(e) {
-      setBtnLoading(btn, false);
-      showResult(result, false, 'Request failed: ' + e);
-    });
-}
-
-function doUpload() {
-  var fi     = document.getElementById('upload_file');
-  var result = document.getElementById('upload_result');
-  var btn    = document.getElementById('upload_btn');
-
-  result.style.display = 'none';
-
-  if (!fi.files || !fi.files[0]) {
-    showResult(result, false, 'Please select a .gz file first.'); return;
-  }
-  
-  var reader = new FileReader();
-  reader.onload = function() {
-    setBtnLoading(btn, true);
-    fetch('/cgi-bin/cgi-upload?sid=' + encodeURIComponent(DASHBOARD_SID) + '&path=/tmp/dashboard/vnstat_upload.gz', {
-      method: 'POST',
-      body: reader.result,
-    })
-      .then(function(r) { return r.json(); })
-      .then(function(d) {
-        setBtnLoading(btn, false);
-        if (d.code === 0) {
-          showResult(result, true, 'Database uploaded to /tmp and validated.');
-          enableRestoreButtons();
+          operationWaiter = null;
+          waiter.resolve(operation.result);
         } else {
-          showResult(result, false, d.stderr || d.detail || 'Upload failed');
+          showPending(waiter.result, 'Working… Waiting for confirmed server completion.');
         }
-      })
-      .catch(function(e) {
-        setBtnLoading(btn, false);
-        showResult(result, false, 'Request failed: ' + e);
-      });
-  };
-  
-  reader.onerror = function() {
-    showResult(result, false, 'Failed to read file.');
-  };
-  
-  reader.readAsArrayBuffer(fi.files[0]);
-}
-
-// auto backup toggle
-var abToggleEl, abWrapEl, abLabelEl, abSubEl, abIntervalEl;
-var abBusy = false;
-
-function cacheAutoBackupElements() {
-  abToggleEl = document.getElementById('ab_toggle');
-  abWrapEl = document.getElementById('ab_toggle_wrap');
-  abLabelEl = document.getElementById('ab_toggle_label');
-  abSubEl = document.getElementById('ab_toggle_sub');
-  abIntervalEl = document.getElementById('ab_toggle_interval');
-}
-
-function applyAutoBackupState(on, interval) {
-  if (!abToggleEl) return;
-
-  abToggleEl.classList.toggle('on', !!on);
-  abToggleEl.setAttribute('aria-checked', String(!!on));
-  if (abWrapEl) abWrapEl.classList.toggle('on', !!on);
-  if (abLabelEl) abLabelEl.textContent = on ? 'Auto backup on' : 'Auto backup off';
-  if (abIntervalEl) abIntervalEl.textContent = on ? (interval || 'every 12h') : 'Off';
-  if (abSubEl) abSubEl.style.display = on ? '' : 'none';
-}
-
-function setAutoBackupBusy(busy) {
-  abBusy = busy;
-  if (!abToggleEl) return;
-  abToggleEl.classList.toggle('busy', busy);
-  abToggleEl.classList.toggle('loading', busy);
-}
-
-function toggleAutoBackup() {
-  if (!abToggleEl || abBusy) return;
-  var isOn = abToggleEl.classList.contains('on');
-  var newVal = isOn ? '0' : '1';
-
-  setAutoBackupBusy(true);
-  // flip it right away, fix it later if it fails
-  applyAutoBackupState(!isOn, abIntervalEl ? abIntervalEl.textContent : null);
-
-  ubusCall('dashboard', 'set_settings', { key: 'vnstat_db', val: newVal })
-    .then(function(d) {
-      if (!d || !d.ok) {
-        applyAutoBackupState(isOn, abIntervalEl ? abIntervalEl.textContent : null);
-        return;
       }
-      // get the real state again, the interval may have changed
-      ubusCall('dashboard', 'vnstat_info').then(function(info) {
-        applyAutoBackupState(info.auto_enabled, info.auto_interval);
-      }).catch(function() {});
-    })
-    .catch(function() {
-      applyAutoBackupState(isOn, abIntervalEl ? abIntervalEl.textContent : null);
-    })
-    .finally(function() { setAutoBackupBusy(false); });
-}
+    }).catch((error) => {
+      if (disposed) return;
+      const status = byId('vnbk_status');
+      showResult(status, false, error);
+      status.dataset.transportError = '1';
+      if (operationWaiter) showResult(operationWaiter.result, false, 'Completion not confirmed; retrying status only. ' + errorMessage(error));
+    }).finally(() => { infoPromise = null; });
+    return infoPromise;
+  }
 
-function initAutoBackupToggle() {
-  cacheAutoBackupElements();
-  var t = abToggleEl;
-  if (!t) return;
-  t.addEventListener('click', toggleAutoBackup);
-  t.addEventListener('keydown', function(e) {
-    if (e.key === ' ' || e.key === 'Enter') {
-      e.preventDefault();
-      toggleAutoBackup();
-    }
+  applyTheme();
+  byId('irs_btn_2').textContent = 'Load';
+  if (window.matchMedia) listen(window.matchMedia('(prefers-color-scheme: dark)'), 'change', applyTheme);
+  listen(byId('vnbk_modal_cancel'), 'click', hideModal);
+  listen(byId('vnbk_modal_confirm'), 'click', () => {
+    const action = modalAction;
+    hideModal();
+    if (action) action();
   });
-}
-
-// load the page data with ubus
-function initPage() {
-  cacheAutoBackupElements();
-  ubusCall('dashboard', 'vnstat_info').then(function(info) {
-    tmpFreeKb = parseInt(info.tmp_free_kb) || 0;
-    flashFreeKb = parseInt(info.flash_free_kb) || 0;
-    document.getElementById('tmp_free_kb').textContent = fmtSize(tmpFreeKb);
-    document.getElementById('flash_free_kb').textContent = fmtSize(flashFreeKb);
-
-    // auto backup toggle
-    applyAutoBackupState(info.auto_enabled, info.auto_interval);
-
-    // backup state
-    backupExists = info.backup_exists;
-    var bs = document.getElementById('ss_backup_state');
-    var sz = document.getElementById('ss_backup_size');
-    if (info.backup_exists) {
-      setStat(bs, 'ok', '\u2713 Found');
-      sz.textContent = info.backup_size_kb + ' KB';
-      var cm = document.getElementById('cm_mtime');
-      var cs = document.getElementById('cm_size');
-      if (cm) cm.textContent = info.backup_mtime || '—';
-      if (cs) cs.textContent = info.backup_size_kb + ' KB';
-    } else {
-      setStat(bs, 'miss', '\u2717 Missing');
-      sz.textContent = '—';
-    }
-
-    // db state
-    var ds = document.getElementById('ss_db_state');
-    var dz = document.getElementById('ss_db_size');
-    if (info.db_exists) {
-      setStat(ds, 'ok', '\u2713 Present');
-      dz.textContent = info.db_size_kb + ' KB';
-    } else {
-      setStat(ds, 'miss', '\u2717 Absent');
-      dz.textContent = '—';
-    }
-
-    // last backup
-    var bk = document.getElementById('ss_last_bk');
-    var bt = document.getElementById('ss_last_bk_trig');
-    if (info.last_backup_ts) {
-      setStat(bk, '', info.last_backup_ts);
-      bt.textContent = 'via ' + (info.last_backup_trigger || '—');
-    } else if (info.backup_mtime) {
-      setStat(bk, '', info.backup_mtime);
-      bt.textContent = '—';
-    } else {
-      setStat(bk, 'dim', 'never');
-      bt.textContent = '—';
-    }
-
-    // last restore
-    var rs = document.getElementById('ss_last_rs');
-    var rt = document.getElementById('ss_last_rs_trig');
-    if (info.last_restore_ts) {
-      setStat(rs, '', info.last_restore_ts);
-      rt.textContent = 'via ' + (info.last_restore_trigger || '—');
-    } else {
-      setStat(rs, 'dim', 'never');
-      rt.textContent = '—';
-    }
-
-    // restore button
-    var irs = document.getElementById('irs_btn');
-    if (irs) {
-      if (info.backup_exists) {
-        irs.disabled = false; irs.classList.remove('disabled'); irs.textContent = 'Load';
-      } else {
-        irs.textContent = 'No backup found';
-      }
-    }
-
-    refreshDownloadLink();
-  }).catch(function(e) {
-    console.error('Failed to load vnstat info:', e);
+  listen(byId('ibk_btn'), 'click', () => doAction('backup', 'ibk_btn', 'ibk_result'));
+  listen(byId('irs_btn'), 'click', () => doAction('restore', 'irs_btn', 'irs_result'));
+  listen(byId('irs_btn_2'), 'click', () => doAction('restore', 'irs_btn_2', 'upload_result'));
+  listen(byId('upload_file'), 'change', onFileSelect);
+  listen(byId('upload_clear'), 'click', () => { byId('upload_file').value = ''; onFileSelect(); });
+  listen(byId('upload_btn'), 'click', uploadFile);
+  listen(byId('ab_toggle'), 'click', toggleAutoBackup);
+  listen(byId('ab_toggle'), 'keydown', (event) => {
+    if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); toggleAutoBackup(); }
   });
-
-  initAutoBackupToggle();
+  listen(window, 'pagehide', (event) => { if (!event.persisted) view.stop(); });
+  view.refresh = updatePage;
+  view._dispose = () => {
+    disposed = true;
+    fileGeneration++;
+    if (activeReader) activeReader.abort();
+    activeReader = null;
+    if (uploadXHR) uploadXHR.abort();
+    uploadXHR = null;
+    if (operationWaiter) {
+      const waiter = operationWaiter;
+      operationWaiter = null;
+      waiter.reject(knownFailure('Backup page stopped.'));
+    }
+    poll.remove(updatePage);
+    cleanup.forEach((callback) => callback());
+    hideModal();
+  };
+  updateButtons();
+  poll.add(updatePage, 2);
+  return updatePage();
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initPage);
-} else {
-  initPage();
-}
+return baseclass.extend({
+  api: api,
+  start() {
+    if (this._ready) return this._ready;
+    const generation = this._generation = (this._generation || 0) + 1;
+    const waiters = [];
+    const wait = (event, ready) => ready ? Promise.resolve() : new Promise((resolve) => {
+      const done = () => { document.removeEventListener(event, done); resolve(); };
+      waiters.push(done);
+      document.addEventListener(event, done, { once: true });
+    });
+    this._cancelStart = () => { waiters.splice(0).forEach((done) => done()); };
+    this._ready = Promise.all([
+      wait('DOMContentLoaded', document.readyState !== 'loading'), wait('luci-loaded', L.loaded),
+    ]).then(() => {
+      if (this._generation !== generation) return;
+      this._cancelStart();
+      this._cancelStart = null;
+      return initializeBackup(this);
+    });
+    return this._ready;
+  },
+  stop() {
+    this._generation = (this._generation || 0) + 1;
+    if (this._cancelStart) this._cancelStart();
+    this._cancelStart = null;
+    if (this._dispose) this._dispose();
+    this._dispose = null;
+    this._ready = null;
+  },
+});

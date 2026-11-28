@@ -1,3 +1,121 @@
+'use strict';
+'require baseclass';
+'require rpc';
+'require poll';
+'require ui';
+
+/* Keep the template route and custom presentation, but use LuCI's client
+ * loader, authenticated RPC framing and shared polling scheduler. */
+function errorMessage(error) {
+  if (typeof error === 'string') return error;
+  if (error && typeof error.message === 'string') return error.message;
+  if (error && error.error) return errorMessage(error.error);
+  return error && error.code ? String(error.code) : 'Unknown error';
+}
+
+function checkedReply(reply) {
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+    throw new Error('dashboard returned an invalid RPC response');
+  }
+  return reply;
+}
+
+function declareCall(method, params) {
+  return rpc.declare({ object: 'dashboard', method: method, params: params,
+    reject: true, nobatch: true, filter: checkedReply });
+}
+
+const calls = {
+  getData: declareCall('get_data', []),
+  forceRefresh: declareCall('force_refresh', []),
+  getSettings: declareCall('get_settings', []),
+  setSettings: declareCall('set_settings', ['key', 'val']),
+  updateCheck: declareCall('update_check', ['force']),
+  fixCron: declareCall('fix_cron', []),
+};
+let signaturesPromise = null;
+
+function signatures() {
+  if (!signaturesPromise) {
+    signaturesPromise = rpc.list('dashboard').then((objects) => {
+      if (!objects || !objects.dashboard || typeof objects.dashboard !== 'object') {
+        throw new Error('dashboard RPC object is unavailable');
+      }
+      return objects.dashboard;
+    }).catch((error) => { signaturesPromise = null; throw error; });
+  }
+  return signaturesPromise;
+}
+
+const api = {
+  getData: calls.getData,
+  forceRefresh: calls.forceRefresh,
+  getSettings: calls.getSettings,
+  async setSettings(key, value) {
+    if (typeof key !== 'string' || typeof value !== 'string') {
+      throw new TypeError('Settings key and value must be strings');
+    }
+    return calls.setSettings(key, value);
+  },
+  async updateCheck(force) {
+    const methods = await signatures();
+    if (!methods.update_check || !('force' in methods.update_check)) {
+      throw new Error('dashboard update_check signature is unavailable');
+    }
+    /* Executable rpcd's old "bool" example is a string, unlike a native
+     * Boolean signature. Send the type actually advertised by ubus. */
+    const type = String(methods.update_check.force).toLowerCase();
+    return calls.updateCheck(type === 'boolean' ? !!force
+      : /^(?:int|integer|int32|number)$/.test(type) ? (force ? 1 : 0) : (force ? '1' : '0'));
+  },
+  fixCron: calls.fixCron,
+};
+
+function initializeDashboard(view) {
+    let disposed = false;
+    const startedAt = Date.now();
+    const timers = new Set();
+    const frames = new Set();
+    const cleanup = [];
+    const pollCallbacks = new Set();
+    function setTimeout(callback, delay) {
+      const handle = window.setTimeout(() => {
+        timers.delete(handle);
+        if (!disposed) callback();
+      }, delay);
+      timers.add(handle);
+      return handle;
+    }
+    function clearTimeout(handle) { window.clearTimeout(handle); timers.delete(handle); }
+    function requestAnimationFrame(callback) {
+      const handle = window.requestAnimationFrame((stamp) => {
+        frames.delete(handle);
+        if (!disposed) callback(stamp);
+      });
+      frames.add(handle);
+      return handle;
+    }
+    function observe(Observer, callback) {
+      const observer = new Observer((...args) => { if (!disposed) callback(...args); });
+      cleanup.push(() => observer.disconnect());
+      return observer;
+    }
+    function listen(target, type, callback, options) {
+      target.addEventListener(type, callback, options);
+      cleanup.push(() => target.removeEventListener(type, callback, options));
+    }
+    function addPoll(callback, interval) {
+      pollCallbacks.add(callback);
+      poll.add(callback, interval);
+    }
+    function removePoll(callback) {
+      pollCallbacks.delete(callback);
+      poll.remove(callback);
+    }
+    function notifyError(title, error) {
+      ui.addNotification(title, document.createTextNode(errorMessage(error)), 'danger');
+    }
+
     /* dashboard scripts */
 
     const THEME_COLORS = {
@@ -79,13 +197,13 @@
         trigger.setAttribute("aria-expanded", "false");
         if (onToggle) onToggle(false);
       };
-      trigger.addEventListener("click", (e) => {
+      listen(trigger, "click", (e) => {
         e.stopPropagation();
         const open = dropdown.classList.toggle("open");
         trigger.setAttribute("aria-expanded", String(open));
         if (onToggle) onToggle(open);
       });
-      document.addEventListener("click", close);
+      listen(document, "click", close);
       return { dropdown: dropdown, trigger: trigger, close: close };
     }
 
@@ -106,6 +224,21 @@
         (c.softirq || 0) +
         (c.steal || 0)
       );
+    }
+
+    function cpuCounters(c) {
+      return c ? {
+        total: cpuJiffies(c),
+        idle: (c.idle || 0) + (c.iowait || 0),
+      } : null;
+    }
+
+    function cpuUsageDelta(curr, prev) {
+      if (!curr || !prev) return null;
+      const total = curr.total - prev.total;
+      if (!(total > 0)) return null;
+      const idle = curr.idle - prev.idle;
+      return Math.min(100, Math.max(0, ((total - idle) / total) * 100));
     }
 
     /* empty state messages */
@@ -165,17 +298,19 @@
             now.getDate();
       }
       updateClock();
-      const clockTimer = setInterval(updateClock, 1000);
+      addPoll(updateClock, 1);
     })();
 
     /* force refresh button */
     (function () {
       const btn = document.getElementById("force_refresh_btn");
       if (!btn) return;
-      btn.addEventListener("click", async () => {
+      listen(btn, "click", async () => {
         btn.disabled = true;
         try {
-          await ubusCall("dashboard", "force_refresh");
+          const reply = await api.forceRefresh();
+          if (disposed) return;
+          if (reply.ok === false || reply.error) throw new Error(errorMessage(reply));
           const cr = window.CustomRealtime;
           cr.prevTime = null;
           cr.prevRX = null;
@@ -185,7 +320,7 @@
           cr.lastCoreCounters = {};
           await cr.update(true);
         } catch (e) {
-          console.warn("Force refresh failed:", e);
+          if (!disposed) notifyError("Force refresh failed", e);
         }
         setTimeout(() => {
           btn.disabled = false;
@@ -193,13 +328,22 @@
       });
     })();
 
+    /* backup and update warnings share the settings badge */
+    function updateSettingsBadge() {
+      const settingsBtn = document.getElementById("settings_btn");
+      if (!settingsBtn) return;
+      const warning = document.querySelector(
+        "#vnstat_db_status_text.warn, #update_status_text.update-available",
+      );
+      settingsBtn.classList.toggle("has-warning", !!warning);
+    }
+
     /* settings panel */
     (function () {
       const settingsBtn = document.getElementById("settings_btn");
       const settingsPanel = document.getElementById("settings_panel");
       if (!settingsBtn || !settingsPanel) return;
 
-      const SETTINGS_OBJ = "dashboard";
       let loaded = false;
 
       function openPanel() {
@@ -211,19 +355,21 @@
         settingsBtn.setAttribute("aria-expanded", "false");
       }
 
-      settingsBtn.addEventListener("click", (e) => {
+      listen(settingsBtn, "click", (e) => {
         e.stopPropagation();
         settingsPanel.classList.contains("open") ? closePanel() : openPanel();
       });
-      document.addEventListener("click", (e) => {
+      listen(document, "click", (e) => {
         if (!settingsPanel.contains(e.target)) closePanel();
       });
-      settingsPanel.addEventListener("click", (e) => e.stopPropagation());
+      listen(settingsPanel, "click", (e) => e.stopPropagation());
 
       // get the current state and set the toggles
       function fetchState() {
-        ubusCall(SETTINGS_OBJ, "get_settings")
+        return api.getSettings()
           .then((data) => {
+            if (disposed) return;
+            if (data.error || data.ok === false) throw new Error(errorMessage(data));
             ["vnstat", "vnstat_db"].forEach((key) => {
               const el = document.getElementById("toggle_" + key);
               if (el) applyToggleState(el, data[key] !== "0");
@@ -232,16 +378,16 @@
               data.vnstat_db !== "0",
               data.vnstat_db_active,
               data.vnstat_db_interval,
+              data.vnstat_db_supported,
             );
           })
           .catch(() => {});
       }
 
-      function applyDbStatus(uciOn, cronActive, cronInterval) {
+      function applyDbStatus(uciOn, cronActive, cronInterval, supported) {
         const dot = document.getElementById("vnstat_db_status_dot");
         const text = document.getElementById("vnstat_db_status_text");
         const fixBtn = document.getElementById("vnstat_db_fix_button");
-        const settingsBtn = document.getElementById("settings_btn");
         if (!dot || !text) return;
 
         dot.className = "csp_status_dot";
@@ -249,11 +395,12 @@
         if (fixBtn) {
           fixBtn.className = "csp_fix_button";
         }
-        if (settingsBtn) {
-          settingsBtn.classList.remove("has-warning");
-        }
-
-        if (!uciOn && !cronActive) {
+        if (supported === false) {
+          dot.classList.add('warn');
+          text.classList.add('warn');
+          text.textContent = 'scheduled backup unavailable — safe database support is not ready';
+          if (fixBtn) fixBtn.classList.add('hidden');
+        } else if (!uciOn && !cronActive) {
           dot.classList.add("inactive");
           text.classList.add("inactive");
           text.textContent = "not scheduled";
@@ -269,15 +416,14 @@
           text.classList.add("warn");
           text.textContent = "cron missing — click to fix or restart service";
           if (fixBtn) fixBtn.classList.remove("hidden");
-          if (settingsBtn) settingsBtn.classList.add("has-warning");
         } else {
           // disabled in uci but cron is still there, leftover entry
           dot.classList.add("warn");
           text.classList.add("warn");
           text.textContent = "stale cron entry found";
           if (fixBtn) fixBtn.classList.add("hidden");
-          if (settingsBtn) settingsBtn.classList.add("has-warning");
         }
+        updateSettingsBadge();
       }
 
       function applyToggleState(el, on) {
@@ -308,38 +454,34 @@
             toggle.classList.remove("loading");
           }
 
-          ubusCall(SETTINGS_OBJ, "set_settings", { key: key, val: newVal })
+          api.setSettings(key, newVal)
             .then((data) => {
-              if (!data.ok) { applyToggleState(toggle, isOn); releaseBusy(); return; }
+              if (disposed) { releaseBusy(); return; }
+              if (data.ok !== true) throw new Error(errorMessage(data));
               // refresh the whole state so the status dot gets updated
               if (key === "vnstat_db") fetchState();
-              // ask for new data so the card shows up or goes away.
-              // the collector needs a moment to notice the force refresh
-              // signal, so keep retrying a few times.
+              // Keep the transition busy until the collector acknowledges it.
+              // The regular two-second LuCI poll performs the retries.
               if (window.CustomRealtime && key === "vnstat") {
                 const cr = window.CustomRealtime;
                 cr.lastUpdate = cr.lastUpdate || {};
-                let attempts = 0;
-                function retryRefresh() {
-                  cr.lastUpdate[key] = 0;
-                  cr.update(true).catch(() => {});
-                  attempts++;
-                  if (attempts < 10) {
-                    setTimeout(retryRefresh, 700);
-                  } else {
-                    releaseBusy();
-                  }
-                }
-                setTimeout(retryRefresh, 400);
+                cr.lastUpdate[key] = 0;
+                cr._settingsTransition = { on: newVal === '1', deadline: Date.now() + 8000, release: releaseBusy };
+                cr.update(true, true);
               } else {
                 releaseBusy();
               }
             })
-            .catch(() => { applyToggleState(toggle, isOn); releaseBusy(); });
+            .catch((error) => {
+              if (disposed) { releaseBusy(); return; }
+              applyToggleState(toggle, isOn);
+              releaseBusy();
+              notifyError('Setting update failed', error);
+            });
         }
 
-        toggle.addEventListener("click", doToggle);
-        toggle.addEventListener("keydown", (e) => {
+        listen(toggle, "click", doToggle);
+        listen(toggle, "keydown", (e) => {
           if (e.key === " " || e.key === "Enter") {
             e.preventDefault();
             doToggle();
@@ -350,26 +492,23 @@
       // fix button
       const fixBtn = document.getElementById("vnstat_db_fix_button");
       if (fixBtn) {
-        fixBtn.addEventListener("click", function () {
+        listen(fixBtn, "click", function () {
           if (this.classList.contains("busy")) return;
           this.classList.add("busy");
 
-          ubusCall("dashboard", "fix_cron")
+          api.fixCron()
             .then((data) => {
+              if (disposed) return;
               if (data.ok) {
                 // worked, update the status
                 fetchState();
               } else {
                 // something went wrong
-                console.error("Failed to fix cron:", data.error);
-                alert(
-                  "Failed to add cron job: " + (data.error || "unknown error"),
-                );
+                notifyError("Failed to add cron job", data);
               }
             })
             .catch((err) => {
-              console.error("Network error:", err);
-              alert("Network error while trying to fix cron job");
+              if (!disposed) notifyError("Failed to add cron job", err);
             })
             .finally(() => {
               this.classList.remove("busy");
@@ -385,91 +524,104 @@
       const elStatusText = document.getElementById("update_status_text");
       const elCheckBtn = document.getElementById("update_check_btn");
       const elReleaseBtn = document.getElementById("update_release_btn");
+      const elUpgradeBtn = document.getElementById("update_upgrade_btn");
       const elUpgradeNote = document.getElementById("update_upgrade_note");
-      const settingsBtn = document.getElementById("settings_btn");
 
       function showError(msg) {
+        if (elUpgradeBtn) elUpgradeBtn.classList.add("hidden");
         if (elUpgradeNote) elUpgradeNote.hidden = true;
         if (elStatusText) {
           elStatusText.textContent = msg;
           elStatusText.className = "csp_update_status_text error";
         }
+        updateSettingsBadge();
         if (elCheckBtn) elCheckBtn.classList.remove("busy");
       }
 
-      function doCheck(force) {
-        if (elUpgradeNote) elUpgradeNote.hidden = true;
-        if (elCheckBtn) elCheckBtn.classList.add("busy");
-        if (elStatusText) {
-          elStatusText.textContent = "checking…";
-          elStatusText.className = "csp_update_status_text";
-        }
+      let checking = false;
+      let checkPromise = null;
+      let useForce = false;
+      let retries = 0;
 
-        var retries = 0;
-        function poll(useForce) {
-          ubusCall("dashboard", "update_check", { force: useForce ? 1 : 0 })
-            .then((data) => {
-              /* rpcd answers "checking" while it does the fetch in the
-                 background, so keep asking until we get a result */
-              if (data.error === "checking" && retries < 25) {
-                retries++;
-                setTimeout(() => poll(false), 2000);
-                return;
-              }
+      function finishCheck() {
+        checking = false;
+        removePoll(checkUpdate);
+        if (elCheckBtn) elCheckBtn.classList.remove('busy');
+      }
 
-              if (elCurrentVer)
-                elCurrentVer.textContent = data.current_version || "unknown";
-              if (elLatestVer)
-                elLatestVer.textContent = data.latest_version || "unknown";
-
-              if (data.error === "checking") {
-                showError("Check timed out — click to retry");
-                return;
-              }
-
-              if (data.error) {
-                showError(data.error);
-                return;
-              }
-
+      function checkUpdate() {
+        if (!checking || disposed) return Promise.resolve();
+        if (checkPromise) return checkPromise;
+        checkPromise = api.updateCheck(useForce)
+          .then((data) => {
+            if (disposed) return;
+            useForce = false;
+            if (data.error === 'checking' && retries < 25) {
+              retries++;
+              return;
+            }
+            if (elCurrentVer) elCurrentVer.textContent = data.current_version || 'unknown';
+            if (elLatestVer) elLatestVer.textContent = data.latest_version || 'unknown';
+            if (data.error === 'checking') {
+              showError('Check timed out — click to retry');
+            } else if (data.error || data.ok === false) {
+              showError(errorMessage(data));
+            } else {
+              if (elUpgradeBtn) elUpgradeBtn.classList.toggle('hidden', !data.has_update);
               if (elUpgradeNote) elUpgradeNote.hidden = !data.has_update;
               if (data.has_update) {
                 if (elStatusText) {
-                  elStatusText.textContent =
-                    "Update available: " + data.latest_version;
-                  elStatusText.className =
-                    "csp_update_status_text update-available";
+                  elStatusText.textContent = 'Update available: ' + data.latest_version;
+                  elStatusText.className = 'csp_update_status_text update-available';
                 }
                 if (elReleaseBtn && data.release_url) {
                   elReleaseBtn.href = data.release_url;
-                  elReleaseBtn.classList.remove("hidden");
+                  elReleaseBtn.classList.remove('hidden');
                 }
-                if (settingsBtn) settingsBtn.classList.add("has-warning");
               } else {
                 if (elStatusText) {
-                  elStatusText.textContent = "Up to date";
-                  elStatusText.className = "csp_update_status_text up-to-date";
+                  elStatusText.textContent = 'Up to date';
+                  elStatusText.className = 'csp_update_status_text up-to-date';
                 }
-                if (elReleaseBtn) elReleaseBtn.classList.add("hidden");
-                if (settingsBtn) settingsBtn.classList.remove("has-warning");
+                if (elReleaseBtn) elReleaseBtn.classList.add('hidden');
               }
-              if (elCheckBtn) elCheckBtn.classList.remove("busy");
-            })
-            .catch((err) => {
-              if (err && err.transient && retries < 3) {
-                retries++;
-                setTimeout(() => poll(false), 2000);
-                return;
-              }
-              showError("Network error");
-              if (settingsBtn) settingsBtn.classList.remove("has-warning");
-            });
+              updateSettingsBadge();
+            }
+            finishCheck();
+          })
+          .catch((error) => {
+            if (disposed) return;
+            useForce = false;
+            if (/timeout|connection|resource not found/i.test(errorMessage(error)) && retries < 3) {
+              retries++;
+              return;
+            }
+            showError(errorMessage(error));
+            finishCheck();
+          })
+          .finally(() => { checkPromise = null; });
+        return checkPromise;
+      }
+
+      function doCheck(force) {
+        if (checkPromise) return checkPromise;
+        checking = true;
+        retries = 0;
+        useForce = !!force;
+        if (elUpgradeBtn) elUpgradeBtn.classList.add('hidden');
+        if (elUpgradeNote) elUpgradeNote.hidden = true;
+        if (elCheckBtn) elCheckBtn.classList.add('busy');
+        if (elStatusText) {
+          elStatusText.textContent = 'checking…';
+          elStatusText.className = 'csp_update_status_text';
         }
-        poll(force);
+        updateSettingsBadge();
+        addPoll(checkUpdate, 2);
+        return checkUpdate();
       }
 
       if (elCheckBtn) {
-        elCheckBtn.addEventListener("click", () => doCheck(true));
+        listen(elCheckBtn, "click", () => doCheck(true));
       }
 
       // always check on page load, do not use the cached answer
@@ -485,6 +637,7 @@
           ts: Date.now(),
           system_uptime_seconds: data.system_uptime_seconds,
           cpu_temp: data.cpu_temp,
+          cpu_temp_valid: data.cpu_temp_valid,
           wifi_temp: data.wifi_temp,
           network: data.network,
           mem: data.mem,
@@ -572,7 +725,7 @@
         overlay.classList.add("dlo_hidden");
         // take the overlay out of the dom after the fade so it does not
         // block clicks later
-        overlay.addEventListener("transitionend", onDone, { once: true });
+        listen(overlay, "transitionend", onDone, { once: true });
         // in case transitionend never fires
         setTimeout(onDone, 500);
       } else {
@@ -662,8 +815,13 @@
       prevTime: null,
       prevDataTs: null,
       _updating: false,
-      _pollQueued: false,
-      _pollTimer: null,
+      _updatePromise: null,
+      _queuedForce: false,
+      _pollCallback: null,
+      _startupTimer: null,
+      _collectingTimer: null,
+      _settingsTransition: null,
+      _stopped: false,
       _bypassMinDelta: false,
       _firstFetchDone: false,
       _firstDeltaReady: false,
@@ -745,6 +903,18 @@
       },
       getTempBadgeClass(t) {
         return "temp_badge_" + tempClass(t);
+      },
+
+      renderCpuTemperature(value, verified) {
+        const badge = this.elements.cpuTempBadge;
+        if (!badge) return;
+        const t = typeof value === "number" ||
+          (typeof value === "string" && value.length <= 64 && value.trim() !== "")
+          ? Number(value) : NaN;
+        const valid = Number.isFinite(t) && t >= -40 && t <= 250 &&
+          (verified === true || (verified === undefined && t > 0));
+        badge.textContent = valid ? Math.round(t) + " °C" : "N/A";
+        badge.className = valid ? "temp_badge " + this.getTempBadgeClass(t) : "temp_badge";
       },
       renderDeviceWidget(device) {
         const el = this.elements;
@@ -868,11 +1038,7 @@
 
         if (cached.network) this.applyNetworkFields(cached.network, true, cached.net?.iface);
 
-        if (el.cpuTempBadge && cached.cpu_temp != null) {
-          const t = Number(cached.cpu_temp) || 0;
-          el.cpuTempBadge.textContent = Math.round(t) + " °C";
-          el.cpuTempBadge.className = "temp_badge " + this.getTempBadgeClass(t);
-        }
+        this.renderCpuTemperature(cached.cpu_temp, cached.cpu_temp_valid);
         if (cached.mem) {
           const memInfo = this.normalizeMemInfo(cached.mem);
           this.renderMemStats(memInfo);
@@ -928,33 +1094,31 @@
         }
       },
 
-      computeCoreUsage(currCores) {
-        const ordered = Object.keys(currCores)
-          .sort(
-            (a, b) =>
-              Number(a.replace(/^\D+/, "")) - Number(b.replace(/^\D+/, "")),
-          )
-          .map((k) => ({
-            name: k,
-            curr: currCores[k],
-            prev: this.lastCoreCounters[k],
-          }));
-
-        const hasprev = ordered.some(({ prev }) => !!prev);
-        this.lastCoreCounters = {};
-        ordered.forEach(({ name, curr }) => {
-          this.lastCoreCounters[name] = curr;
+      computeCpuUsage(data, skipDelta) {
+        const curr = cpuCounters(data.cpu);
+        const cores = {};
+        (data.cpu_cores || []).forEach((c) => {
+          cores["cpu" + c.id] = cpuCounters(c);
         });
-        if (!hasprev) return null;
+        const names = Object.keys(cores).sort(
+          (a, b) => Number(a.replace(/^\D+/, "")) - Number(b.replace(/^\D+/, "")),
+        );
+        const cpuPercent = cpuUsageDelta(curr, this.lastCpu);
+        const coreUsage = names.map((name) =>
+          cpuUsageDelta(cores[name], this.lastCoreCounters[name]),
+        );
+        const needsCores = data.cpu_multi_core === true || names.length > 1;
+        const ready = cpuPercent !== null && (!needsCores ||
+          (names.length > 0 && coreUsage.every((value) => value !== null)));
 
-        return ordered.map(({ curr, prev }) => {
-          if (!prev) return 0;
-          const pT = cpuJiffies(prev);
-          const cT = cpuJiffies(curr);
-          const dT = cT - pT,
-            dI = curr.idle - prev.idle;
-          return dT > 0 ? ((dT - dI) / dT) * 100 : 0;
-        });
+        // Commit one fetched snapshot before any deferred widget writes. Even
+        // a too-close sample primes both baselines, without publishing a delta.
+        this.lastCpu = curr;
+        this.lastCoreCounters = cores;
+        return {
+          cpuPercent: !skipDelta && ready ? cpuPercent : null,
+          coreUsage: !skipDelta && ready && names.length > 1 ? coreUsage : null,
+        };
       },
 
       _showVnstatWarning(warnEl, contentEl, dropdown, menu, trigger, labelEl, cls, html, pending = false) {
@@ -1148,7 +1312,7 @@
         const sparkCanvas = this.elements.mem_sparkline;
         const sparkTooltip = this.elements.mem_spark_tooltip;
         if (sparkCanvas && sparkTooltip) {
-          sparkCanvas.addEventListener("mousemove", (e) => {
+          listen(sparkCanvas, "mousemove", (e) => {
             const pts = this.memSparkHistory;
             if (!pts.length) return;
             const rect = sparkCanvas.getBoundingClientRect();
@@ -1163,14 +1327,14 @@
             this._sparkHoverIdx = clamped;
             this.drawSparkline(clamped);
           });
-          sparkCanvas.addEventListener("mouseleave", () => {
+          listen(sparkCanvas, "mouseleave", () => {
             sparkTooltip.style.display = "none";
             this._sparkHoverIdx = null;
             this.drawSparkline();
           });
 
           if (typeof ResizeObserver !== "undefined") {
-            new ResizeObserver(() => {
+            observe(ResizeObserver, () => {
               this.drawSparkline(
                 this._sparkHoverIdx != null ? this._sparkHoverIdx : null,
               );
@@ -1292,13 +1456,12 @@
         // get_data just returns whatever the daemon has collected, it has
         // no force flag. For a forced refresh we call force_refresh
         // separately, that one makes the daemon drop its cache.
-        return ubusCall("dashboard", "get_data").then(function(data) {
+        return api.getData().then(function(data) {
           if (data && data.error === "collecting") {
             return { __collecting: true, retry_ms: data.retry_ms || 500 };
           }
           if (data && data.error) {
-            console.error("rpcd error:", data.error);
-            throw new Error("rpcd: " + data.error);
+            throw new Error("rpcd: " + errorMessage(data));
           }
           return data;
         });
@@ -1569,11 +1732,23 @@
         }
       },
 
-      async update(initial = false, force = false) {
-        if (this._updating) {
-          this._pollQueued = true;
-          return;
+      update(initial = false, force = false) {
+        if (this._stopped) return Promise.resolve();
+        if (this._updatePromise) {
+          this._queuedForce = this._queuedForce || initial || force;
+          return this._updatePromise;
         }
+        this._updatePromise = this.performUpdate(initial, force).finally(() => {
+          this._updatePromise = null;
+          if (this._queuedForce && !this._stopped) {
+            this._queuedForce = false;
+            return this.update(true, true);
+          }
+        });
+        return this._updatePromise;
+      },
+
+      async performUpdate(initial = false, force = false) {
 
         /* slow down the polling when rpcd is having problems, but still
            let the first and forced calls through */
@@ -1587,12 +1762,23 @@
 
         this._updating = true;
 
-        const now = Date.now();
+        // Anchor the first widget refresh to page initialization, before the
+        // LuCI scheduler's first tick. Module loading must not defer a 20s
+        // presentation refresh to the following two-second polling slot.
+        const now = initial && !this._firstFetchDone ? startedAt : Date.now();
         try {
           const data = await this.fetchData();
+          if (this._stopped) return;
 
           if (data && data.__collecting) {
-            setTimeout(() => this.update(false, force), data.retry_ms || 500);
+            // Only initial collection uses a bounded subsecond retry. Once
+            // the splash finishes, LuCI's two-second poll owns the retries.
+            if (this._initialLoading && this._collectingTimer == null) {
+              this._collectingTimer = setTimeout(() => {
+                this._collectingTimer = null;
+                this.update(false, force);
+              }, Math.max(100, Math.min(1000, Number(data.retry_ms) || 500)));
+            }
             return;
           }
 
@@ -1661,17 +1847,8 @@
             pending.push(() => this.pushPingSample(pingMs));
           }
 
+          const { cpuPercent, coreUsage } = this.computeCpuUsage(data, skipDelta);
           if (data?.cpu) {
-            const c = data.cpu;
-            const total = cpuJiffies(c);
-            const idle = (c.idle || 0) + (c.iowait || 0);
-            let cpuPercent = null;
-            if (this.lastCpu && !skipDelta) {
-              const dT = total - this.lastCpu.total,
-                dI = idle - this.lastCpu.idle;
-              if (dT > 0) cpuPercent = ((dT - dI) / dT) * 100;
-            }
-            this.lastCpu = { total, idle };
 
             if (cpuPercent !== null) {
               this._firstDeltaReady = true;
@@ -1703,18 +1880,7 @@
               });
             }
 
-            pending.push(() => {
-              if (!el.cpuTempBadge) return;
-              if (data.cpu_temp != null) {
-                const t = Number(data.cpu_temp);
-                el.cpuTempBadge.textContent = Math.round(t) + " °C";
-                el.cpuTempBadge.className =
-                  "temp_badge " + this.getTempBadgeClass(t);
-              } else {
-                el.cpuTempBadge.textContent = "N/A";
-                el.cpuTempBadge.className = "temp_badge";
-              }
-            });
+            pending.push(() => this.renderCpuTemperature(data.cpu_temp, data.cpu_temp_valid));
 
             if (initial && "cpu_multi_core" in data) {
               const chartWrap = document.querySelector(".cpu_merged_chart");
@@ -1727,12 +1893,9 @@
               }
             }
 
-            if (data.cpu_cores && data.cpu_cores.length > 1) {
+            if (coreUsage) {
               pending.push(() => {
-                const coresObj = {};
-                data.cpu_cores.forEach((c) => { coresObj["cpu" + c.id] = c; });
-                const usage = this.computeCoreUsage(coresObj);
-                if (!usage || skipDelta) return;
+                const usage = coreUsage;
                 if (!cpuCoreChart) {
                   const anchor = document.querySelector(".cpu_merged_chart");
                   if (!anchor) return;
@@ -1837,10 +2000,11 @@
 
             if (
               initial ||
+              !this.lastUpdate.wifiCounts ||
               now - (this.lastUpdate.wifiCounts || 0) >=
                 this.config.wifiCountsInterval
             ) {
-              this.lastUpdate.wifiCounts = now;
+              if (data.wifi.pending !== true) this.lastUpdate.wifiCounts = now;
 
               const sortedAps = (Array.isArray(data.wifi.aps) ? data.wifi.aps : []).slice().sort((a, b) => {
                 const ca = Number(a.count || 0),
@@ -1897,11 +2061,13 @@
 
           if (
             initial ||
+            !this.lastUpdate.clients ||
             now - (this.lastUpdate.clients || 0) >=
               this.config.clientsUpdateInterval
           ) {
-            this.lastUpdate.clients = now;
             if (data?.lan) {
+              // Keep the first completed scan eligible on the next fast poll.
+              if (data.lan.pending !== true) this.lastUpdate.clients = now;
               const ports = data.lan.ports || [];
               const total = data.lan.total || 0;
 
@@ -2097,7 +2263,7 @@
           if (pending.length || (this._initialLoading && this._firstDeltaReady && this._vnstatReady)) {
             /* use setTimeout(0), requestAnimationFrame does not run in a
                background tab and some LuCI iframes report hidden wrong */
-             setTimeout(() => {
+             await new Promise((resolve) => setTimeout(() => {
                pending.forEach((fn, i) => {
                  try {
                    fn();
@@ -2106,9 +2272,11 @@
                  }
                });
                if (this._initialLoading && this._firstDeltaReady && this._vnstatReady) markFresh();
-             }, 0);
+               resolve();
+             }, 0));
           }
         } catch (e) {
+          if (this._stopped) return;
           this._consecutiveErrors++;
           this._lastErrorTime = Date.now();
 
@@ -2132,12 +2300,13 @@
           }
         } finally {
           this._updating = false;
-          const q = this._pollQueued;
-          this._pollQueued = false;
-          if (q)
-            setTimeout(() => {
-              this.update(false);
-            }, 0);
+          const transition = this._settingsTransition;
+          if (transition && ((this.lastVnstatData &&
+              (this.lastVnstatData.disabled !== true) === transition.on &&
+              this.lastVnstatData.pending !== true) || Date.now() >= transition.deadline)) {
+            this._settingsTransition = null;
+            transition.release();
+          }
         }
       },
 
@@ -2157,7 +2326,7 @@
         initNetChart();
 
         // build the per core chart right away when multi core is on
-        ubusCall("dashboard", "get_settings")
+        api.getSettings()
           .then((s) => {
             if (s.multi_core !== "0" && !cpuCoreChart) {
               const anchor = document.querySelector(".cpu_merged_chart");
@@ -2172,46 +2341,19 @@
           })
           .catch(() => {});
 
-        // first fetch only saves the baseline values, cpu% and wan speed
-        // need a second one to be calculated
-        try {
-          await this.update(true);
-        } catch (_) {}
-
         // remove the overlay after 8s even if the deltas never show up
         this._initialLoadingTimer = setTimeout(() => markFresh(), 8000);
 
-        // Wait for real deltas and a completed usage result, not the fast
-        // snapshot's empty placeholders. The safety timeout remains bounded.
-        const _tryDismiss = () => {
-          if (!this._initialLoading) return;
-          if (this._firstDeltaReady && this._vnstatReady) {
-            markFresh();
-          } else {
-            setTimeout(() => {
-              if (!this._initialLoading) return;
-              this._bypassMinDelta = true;
-              this.update(false, true);
-            }, 1000);
-          }
-        };
-
-        setTimeout(() => {
+        // A single subsecond sample establishes the first CPU delta. The
+        // readiness gates and normal retry/backoff remain in update().
+        this._startupTimer = setTimeout(() => {
+          this._startupTimer = null;
           this._bypassMinDelta = true;
-          this.update(false, true).finally(_tryDismiss);
+          this.update(false, true);
         }, 500);
 
-        /* setInterval on the main thread only, web workers get throttled
-           when the tab is hidden and that stopped the polling completely */
-        if (this._pollTimer != null) {
-          try {
-            clearInterval(this._pollTimer);
-          } catch (_) {}
-          this._pollTimer = null;
-        }
-        this._pollTimer = window.setInterval(() => {
-          this.update(false);
-        }, this.config.fetchInterval);
+        this._pollCallback = () => this.update(false);
+        addPoll(this._pollCallback, this.config.fetchInterval / 1000);
 
         let _resumeGuard = false;
 
@@ -2237,17 +2379,30 @@
           this.update(false, true);
         };
 
-        document.addEventListener("visibilitychange", () => {
+        listen(document, "visibilitychange", () => {
           if (!document.hidden) handleResume();
         });
 
-        window.addEventListener("pageshow", (e) => {
+        listen(window, "pageshow", (e) => {
           if (e.persisted) handleResume();
         });
 
-        window.addEventListener("hashchange", () => {
+        listen(window, "hashchange", () => {
           setTimeout(handleResume, 100);
         });
+
+        return this.update(true);
+      },
+
+      stop() {
+        this._stopped = true;
+        if (this._pollCallback) removePoll(this._pollCallback);
+        this._pollCallback = null;
+        clearTimeout(this._startupTimer);
+        clearTimeout(this._collectingTimer);
+        clearTimeout(this._initialLoadingTimer);
+        if (this._settingsTransition) this._settingsTransition.release();
+        this._settingsTransition = null;
       },
     };
 
@@ -2299,11 +2454,9 @@
           window.matchMedia("(prefers-color-scheme: dark)").matches
             ? "dark"
             : "light";
-        window
-          .matchMedia("(prefers-color-scheme: dark)")
-          .addEventListener("change", (e) =>
-            toggleTheme(e.matches ? "dark" : "light"),
-          );
+        listen(window.matchMedia("(prefers-color-scheme: dark)"), "change", (e) =>
+          toggleTheme(e.matches ? "dark" : "light"),
+        );
       } catch (_) {}
       toggleTheme(mode);
     })();
@@ -2791,7 +2944,7 @@
 
       if (wanMenu) {
         wanMenu.querySelectorAll(".wan-unit-option").forEach((opt) => {
-          opt.addEventListener("click", (e) => {
+          listen(opt, "click", (e) => {
             e.stopPropagation();
             applyWanUnit(opt.dataset.unit);
             if (wanDd) wanDd.close();
@@ -2843,7 +2996,7 @@
       }
 
       if (menu) {
-        menu.addEventListener("click", (e) => {
+        listen(menu, "click", (e) => {
           const opt = e.target.closest(".dropdown-option");
           if (opt) {
             e.stopPropagation();
@@ -2884,9 +3037,9 @@
         resizeTimer = setTimeout(resizeAllCharts, 150);
       }
 
-      window.addEventListener("resize", onResize);
+      listen(window, "resize", onResize);
       if (typeof ResizeObserver !== "undefined") {
-        const ro = new ResizeObserver(() => onResize());
+        const ro = observe(ResizeObserver, () => onResize());
         const wNet = document.querySelector(".wan_merged_chart");
         const wCpu = document.querySelector(".cpu_merged_chart");
         const wPing = document.querySelector(".ping_chart_wrap");
@@ -2895,16 +3048,16 @@
         if (wPing) ro.observe(wPing);
       }
       if (screen.orientation) {
-        screen.orientation.addEventListener("change", onResize);
+        listen(screen.orientation, "change", onResize);
       } else {
-        window.addEventListener("orientationchange", onResize);
+        listen(window, "orientationchange", onResize);
       }
 
       (function watchDPR() {
         const mq = window.matchMedia(
           "(resolution: " + window.devicePixelRatio + "dppx)",
         );
-        mq.addEventListener("change", function handler() {
+        listen(mq, "change", function handler() {
           mq.removeEventListener("change", handler);
           onResize();
           watchDPR();
@@ -2924,7 +3077,7 @@
         panel.classList.toggle("popup-theme-light", isLight);
       }
       applyTheme();
-      const themeObserver = new MutationObserver(applyTheme);
+      const themeObserver = observe(MutationObserver, applyTheme);
       const themeContainer = document.getElementById("custom_status_container");
       if (themeContainer)
         themeObserver.observe(themeContainer, {
@@ -2952,16 +3105,16 @@
         btn.setAttribute("aria-expanded", "false");
       }
 
-      btn.addEventListener("click", (e) => {
+      listen(btn, "click", (e) => {
         e.stopPropagation();
         panel.hidden ? openPopup() : closePopup();
       });
-      panel.addEventListener("click", (e) => e.stopPropagation());
-      document.addEventListener("click", (e) => {
+      listen(panel, "click", (e) => e.stopPropagation());
+      listen(document, "click", (e) => {
         if (panel.hidden) return;
         if (!wrap.contains(e.target)) closePopup();
       });
-      document.addEventListener("keydown", (e) => {
+      listen(document, "keydown", (e) => {
         if (e.key === "Escape" && !panel.hidden) closePopup();
       });
     })();
@@ -2982,11 +3135,11 @@
         const go = () => {
           chart.options.animation = introAnim;
           chart.update();
-          window.setTimeout(() => {
+          setTimeout(() => {
             chart.options.animation = false;
           }, INTRO_MS + 80);
         };
-        if (delayMs > 0) window.setTimeout(go, delayMs);
+        if (delayMs > 0) setTimeout(go, delayMs);
         else go();
       }
 
@@ -3059,22 +3212,68 @@
 
       // button clicks
       if (ipv4EyeBtn) {
-        ipv4EyeBtn.addEventListener("click", toggleIPv4);
+        listen(ipv4EyeBtn, "click", toggleIPv4);
       }
 
       if (ipv6EyeBtn) {
-        ipv6EyeBtn.addEventListener("click", toggleIPv6);
+        listen(ipv6EyeBtn, "click", toggleIPv6);
       }
 
       // set the ip visibility the first time
       applyVisibility();
     })();
 
-    /* start */
-    if (document.readyState === "loading") {
-      window.addEventListener("DOMContentLoaded", () =>
-        window.CustomRealtime.start(),
-      );
-    } else {
-      window.CustomRealtime.start();
-    }
+    view.realtime = window.CustomRealtime;
+    view.toggleTheme = toggleTheme;
+    view._dispose = () => {
+      disposed = true;
+      view.realtime.stop();
+      pollCallbacks.forEach((callback) => poll.remove(callback));
+      pollCallbacks.clear();
+      timers.forEach((handle) => window.clearTimeout(handle));
+      timers.clear();
+      frames.forEach((handle) => window.cancelAnimationFrame(handle));
+      frames.clear();
+      cleanup.forEach((callback) => callback());
+      cleanup.length = 0;
+      [netChart, cpuLineChart, cpuCoreChart, pingChart].forEach((chart) => {
+        if (chart) chart.destroy();
+      });
+      if (window.CustomRealtime === view.realtime) delete window.CustomRealtime;
+      view.realtime = null;
+    };
+    listen(window, 'pagehide', (event) => { if (!event.persisted) view.stop(); });
+    return view.realtime.start();
+}
+
+return baseclass.extend({
+  api: api,
+  start() {
+    if (this._ready) return this._ready;
+    const generation = this._generation = (this._generation || 0) + 1;
+    const waiters = [];
+    const wait = (event, ready) => ready ? Promise.resolve() : new Promise((resolve) => {
+      const done = () => { document.removeEventListener(event, done); resolve(); };
+      waiters.push(done);
+      document.addEventListener(event, done, { once: true });
+    });
+    this._cancelStart = () => { waiters.splice(0).forEach((done) => done()); };
+    this._ready = Promise.all([
+      wait('DOMContentLoaded', document.readyState !== 'loading'), wait('luci-loaded', L.loaded),
+    ]).then(() => {
+      if (this._generation !== generation) return;
+      this._cancelStart();
+      this._cancelStart = null;
+      return initializeDashboard(this);
+    });
+    return this._ready;
+  },
+  stop() {
+    this._generation = (this._generation || 0) + 1;
+    if (this._cancelStart) this._cancelStart();
+    this._cancelStart = null;
+    if (this._dispose) this._dispose();
+    this._dispose = null;
+    this._ready = null;
+  },
+});

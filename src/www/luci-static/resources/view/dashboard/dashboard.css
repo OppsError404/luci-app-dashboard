@@ -385,6 +385,7 @@
   position: relative;
 }
 .cc_settings_panel {
+  --csp-backup-btn-font-size: 0.72rem;
   display: none;
   position: absolute;
   top: calc(100% + 8px);
@@ -544,7 +545,7 @@
   box-sizing: border-box;
   border-radius: 6px;
   border: 1px solid transparent;
-  font-size: 0.72rem;
+  font-size: var(--csp-backup-btn-font-size);
 }
 .wan_client_btn {
   gap: 6px;
@@ -2290,6 +2291,15 @@ a.model_widget:hover {
     -webkit-tap-highlight-color: transparent;
   }
 }
+@media (max-width: 600px) {
+  #settings_panel .csp_update_btn_check {
+    -webkit-appearance: none;
+    appearance: none;
+    font-family: inherit;
+    /* LuCI Bootstrap forces 14px on native buttons on phones. */
+    font-size: var(--csp-backup-btn-font-size) !important;
+  }
+}
 @media (max-width: 480px) {
   /* smaller eye button */
   .ip-eye-btn {
@@ -2319,7 +2329,6 @@ a.model_widget:hover {
   .csp_update_btn_check {
     align-self: flex-start;
     padding: 3px 8px;
-    font-size: 0.6rem;
     gap: 3px;
   }
   .csp_update_btn_check i {

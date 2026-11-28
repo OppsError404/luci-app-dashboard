@@ -1,62 +1,6 @@
 {% include('header') %}
 <link rel="stylesheet" href="/luci-static/resources/view/dashboard/vnstat_backup.css">
 
-<script>
-var DASHBOARD_SID = "{{ ctx.authsession }}";
-function ubusCall(obj, method, params) {
-  return fetch("/ubus", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0", id: 1,
-      method: "call",
-      params: [DASHBOARD_SID, obj, method, params || {}]
-    })
-  }).then(function(r) { return r.json(); }).then(function(res) {
-    if (res.result && res.result[0] === 0) return res.result[1];
-    throw new Error((res.error && res.error.message) || "ubus call failed");
-  });
-}
-function applyTheme() {
-  var mode = "dark";
-  try {
-    var stored = localStorage.getItem("__custom_theme");
-    if (stored === "light" || stored === "dark") {
-      mode = stored;
-    } else {
-      mode = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    }
-  } catch(_) {}
-  var el = document.getElementById("vnbk");
-  if (el) {
-    el.classList.remove("theme-light", "theme-dark");
-    el.classList.add(mode === "light" ? "theme-light" : "theme-dark");
-  }
-}
-function onThemeChange(e) {
-  var stored;
-  try { stored = localStorage.getItem("__custom_theme"); } catch(_) {}
-  if (stored === "light" || stored === "dark") return;
-  var el = document.getElementById("vnbk");
-  if (el) {
-    el.classList.remove("theme-light", "theme-dark");
-    el.classList.add(e.matches ? "theme-dark" : "theme-light");
-  }
-}
-if (window.matchMedia) {
-  try {
-    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", onThemeChange);
-  } catch(_) {
-    try { window.matchMedia("(prefers-color-scheme: dark)").addListener(onThemeChange); } catch(__) {}
-  }
-}
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", applyTheme);
-} else {
-  applyTheme();
-}
-</script>
-
 <div id="vnbk">
 
 <div id="vnbk_modal_ovl" class="vnbk-modal-ovl">
@@ -64,7 +8,7 @@ if (document.readyState === "loading") {
     <h3 id="vnbk_modal_title">Confirm Action</h3>
     <p id="vnbk_modal_msg"></p>
     <div class="vnbk-modal-btns">
-      <button class="btn" style="background:rgba(255,255,255,0.1); color:#fff; border:1px solid rgba(255,255,255,0.15)" onclick="hideVnbkModal()">Cancel</button>
+      <button class="btn" id="vnbk_modal_cancel" style="background:rgba(255,255,255,0.1); color:#fff; border:1px solid rgba(255,255,255,0.15)">Cancel</button>
       <button class="btn red" id="vnbk_modal_confirm">Confirm</button>
     </div>
   </div>
@@ -88,6 +32,8 @@ if (document.readyState === "loading") {
       </div>
     </div>
   </div>
+
+  <div class="result-banner" id="vnbk_status" role="status" aria-live="polite"></div>
 
   <!-- stats -->
   <div class="stat-strip">
@@ -132,16 +78,16 @@ if (document.readyState === "loading") {
         <p class="card-desc">
           Compress the live vnStat database to
           <span class="path-chip">/etc/vnstat/backup/vnstat.db.gz</span> right now.
-          Safe to run at any time &mdash; vnstatd keeps running during the backup.
+          Availability depends on the backend's safe database snapshot support.
         </p>
         <div class="card-actions">
-          <button class="btn purple" id="ibk_btn" onclick="doAction('backup', 'ibk_btn', 'ibk_result')">Backup Now</button>
+          <button class="btn purple" id="ibk_btn">Backup Now</button>
         </div>
         <div class="result-banner" id="ibk_result"></div>
       </div>
       <div class="card-meta">
         <span>Writes to: <b>/etc/vnstat/backup/vnstat.db.gz</b></span>
-        <span>vnstatd stays running</span>
+        <span>Requires safe snapshot support</span>
       </div>
     </div>
 
@@ -203,26 +149,26 @@ if (document.readyState === "loading") {
           <div class="card-title">Upload &amp; Restore Database</div>
         </div>
         <p class="card-desc">
-          Upload a <span class="path-chip">vnstat.db.gz</span> from your PC to the router flash.
-          Validation is performed on upload. Use the Restore button to apply it to the live database.
+          Select a <span class="path-chip">vnstat.db.gz</span> from your PC.
+          Upload checks and stores the backup first. Use Load to replace the live database after confirmation.
         </p>
         <div class="upload-row">
           <div style="position:relative; display:flex; align-items:center;">
-            <input type="file" id="upload_file" accept=".gz" onchange="onFileSelect()">
-            <button id="upload_clear" onclick="clearUpload()" title="Clear selection" 
+            <input type="file" id="upload_file" accept=".gz">
+            <button id="upload_clear" title="Clear selection"
               style="display:none; position:absolute; right:8px; border:none; background:none; color:#ef4444; cursor:pointer; font-size:1.1rem; line-height:1; padding:0;">
               &times;
             </button>
           </div>
           <div class="card-actions" style="margin-top:0">
-            <button class="btn green disabled" id="upload_btn" onclick="doUpload()" disabled>Upload</button>
-            <button class="btn orange disabled" id="irs_btn_2" onclick="doAction('restore', 'irs_btn_2', 'upload_result')" disabled>Restore</button>
+            <button class="btn green disabled" id="upload_btn" disabled>Upload</button>
+            <button class="btn orange disabled" id="irs_btn_2" disabled>Load</button>
           </div>
         </div>
         <div class="result-banner" id="upload_result"></div>
       </div>
       <div class="card-meta">
-        <span>Validated: gzip integrity + SQLite header</span>
+        <span>Checked by the server before import &mdash; loading is a separate step</span>
         <span>Storage free: <b>/tmp: <span id="tmp_free_kb">…</span></b> &middot; <b>Flash: <span id="flash_free_kb">…</span></b></span>
       </div>
     </div>
@@ -230,6 +176,17 @@ if (document.readyState === "loading") {
 
 </div>
 
-<script src="/luci-static/resources/view/dashboard/vnstat_backup.js"></script>
+<script>
+  L.require('view.dashboard.vnstat_backup').then(function(backup) {
+    return backup.start();
+  }).catch(function(error) {
+    var banner = document.getElementById('vnbk_status');
+    if (banner) {
+      banner.textContent = 'Backup page failed to load: ' + error.message;
+      banner.style.display = 'block';
+    }
+    console.error(error);
+  });
+</script>
 
 {% include('footer') %}
