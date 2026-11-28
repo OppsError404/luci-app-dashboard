@@ -88,17 +88,23 @@ function version() {
 	let found = control && match(control, /(^|\n)Version: ([^\n]+)(\n|$)/);
 	return found ? found[2] : null;
 }
-function process(pid) {
+function process_stat(pid) {
 	if (!match('' + pid, /^[1-9][0-9]*$/) || int(pid) < 2) return null;
 	let raw = read('/proc/' + pid + '/stat', 8192), fields = raw && match(raw, /^([0-9]+) \((.*)\) (.*)$/);
 	let parts = fields && split(trim(fields[3]), / +/);
-	if (!parts || length(parts) < 20 || parts[0] == 'Z') return null;
-	let root = fs.stat('/proc/' + pid + '/root'), owner = fs.stat('/proc/' + pid);
+	if (!parts || length(parts) < 20 || index([ 'Z', 'X', 'x' ], parts[0]) >= 0) return null;
+	return { pid: int(fields[1]), start: parts[19], ppid: int(parts[1]) };
+}
+function process(pid) {
+	let first = process_stat(pid);
+	if (!first) return null;
+	let path = '/proc/' + pid, root = fs.stat(path + '/root'), owner = fs.stat(path);
 	if (!same_file(root, fs.stat('/')) || owner?.uid != fs.stat('/proc/self').uid) return null;
-	let argv = split(read('/proc/' + pid + '/cmdline', 16384) || '', '\x00');
+	let argv = split(read(path + '/cmdline', 16384) || '', '\x00'), exe = fs.readlink(path + '/exe');
 	if (argv[-1] == '') pop(argv);
-	return { pid: int(fields[1]), start: parts[19], ppid: int(parts[1]), pgrp: int(parts[2]),
-		session: int(parts[3]), argv, exe: fs.readlink('/proc/' + pid + '/exe') };
+	let last = process_stat(pid);
+	if (last?.start != first.start || !same_file(owner, fs.stat(path))) return null;
+	return { ...last, argv, exe, owner };
 }
 function legacy_kind(p) {
 	let argv = p.argv, exe = p.exe || '';
@@ -136,18 +142,30 @@ function inventory() {
 	let changed = true;
 	while (changed) {
 		changed = false;
-		for (let p in all) if (!owned['' + p.pid] && owned['' + p.ppid]) {
-			owned['' + p.pid] = p; changed = true;
+		for (let p in all) {
+			if (p.kind == 'mutation' || p.descendant) continue;
+			let parent = owned['' + p.ppid], child = parent && process_stat(p.pid);
+			if (!child || child.start != p.start || child.ppid != parent.pid ||
+				process_stat(parent.pid)?.start != parent.start || !same_file(parent.owner, fs.stat('/proc/' + parent.pid))) continue;
+			// A fork can still look exactly like its legacy parent until exec.
+			p.descendant = true; owned['' + p.pid] = p; changed = true;
 		}
 	}
 	return { roots, owned: values(owned), mutations: filter(roots, p => p.kind == 'mutation') };
 }
+function still_running(p) { return process_stat(p.pid)?.start == p.start; }
 function signal_owned(p, name) {
 	let fresh = process(p.pid);
-	if (!fresh || fresh.start != p.start) return;
-	if (sprintf('%J', fresh.argv) != sprintf('%J', p.argv) || fresh.exe != p.exe) die('Migration process identity changed');
-	if (system([ '/bin/kill', '-' + name, '' + p.pid ], 1000) != 0 && process(p.pid)?.start == p.start)
+	if (!fresh || fresh.start != p.start || !same_file(fresh.owner, p.owner) || !fresh.exe || !length(fresh.argv)) return false;
+	let kind = legacy_kind(fresh);
+	// Roots must still be the verified legacy command. Captured descendants
+	// may exec a helper without changing their kernel process identity.
+	if (kind == 'mutation' || (!p.descendant && (kind != p.kind || fresh.exe != p.exe ||
+		sprintf('%J', fresh.argv) != sprintf('%J', p.argv)))) return false;
+	if (!still_running(p) || !same_file(fresh.owner, fs.stat('/proc/' + p.pid))) return false;
+	if (system([ '/bin/kill', '-' + name, '' + p.pid ], 1000) != 0 && still_running(p))
 		die('Legacy process signal failed');
+	return true;
 }
 function call(bus, method, payload) {
 	let reply = bus.call('service', method, payload), error = ubus.error(true);
@@ -258,14 +276,14 @@ function prepare(bus) {
 	let tracked = sample.owned;
 	let current = service_state(bus);
 	if (current.present) call(bus, 'delete', { name: 'dashboard' });
-	for (let p in tracked) signal_owned(p, 'TERM');
 	until = mono() + 5.0;
 	let lock = null;
 	while (true) {
 		let fresh = inventory();
 		for (let p in fresh.owned)
-			if (!length(filter(tracked, old => old.pid == p.pid && old.start == p.start))) { push(tracked, p); signal_owned(p, 'TERM'); }
-		let remaining = filter(tracked, p => process(p.pid)?.start == p.start);
+			if (!length(filter(tracked, old => old.pid == p.pid && old.start == p.start))) push(tracked, p);
+		for (let p in tracked) if (!p.term_sent) p.term_sent = signal_owned(p, 'TERM');
+		let remaining = filter(tracked, still_running);
 		let reply = call(bus, 'list', { name: 'dashboard' });
 		if (!length(remaining) && !length(fresh.roots) &&
 			!length(filter(values(reply.dashboard?.instances || {}), i => i.running == true))) lock = daemon_guard();
@@ -279,7 +297,7 @@ function prepare(bus) {
 	if (!lock) {
 		until = mono() + 2.0;
 		while (!interrupted && mono() < until) {
-			if (!length(inventory().roots) && !length(filter(tracked, p => process(p.pid)?.start == p.start))) lock = daemon_guard();
+			if (!length(inventory().roots) && !length(filter(tracked, still_running))) lock = daemon_guard();
 			if (lock) break;
 			sleep(100);
 		}
