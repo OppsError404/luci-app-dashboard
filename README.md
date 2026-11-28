@@ -1,6 +1,6 @@
 # LuCI Realtime Dashboard
 
-Real-time system monitoring dashboard and vnStat database backup manager for OpenWrt. Renders live charts and stats inside the LuCI web UI. No external services or build tools required.
+Real-time system monitoring dashboard and vnStat database backup manager for OpenWrt. Local charts and statistics work without internet access; internet reachability checks, public IP/ISP lookups, and update checks use external services.
 
 **Official upstream repository for the OpenWrt luci-app-dashboard package.**
 
@@ -11,7 +11,7 @@ Real-time system monitoring dashboard and vnStat database backup manager for Ope
 ### For OpenWrt v25.12 or newer (.apk)
 
 ```bash
-apk update && \wget --no-check-certificate -O /tmp/luci-app-dashboard.apk "https://github.com/OppsError404/luci-app-dashboard/releases/download/v2.0.0-r7/luci-app-dashboard-2.0.0-r7.apk" && \
+apk update && \wget --no-check-certificate -O /tmp/luci-app-dashboard.apk "https://github.com/OppsError404/luci-app-dashboard/releases/download/v2.0.0-r8/luci-app-dashboard-2.0.0-r8.apk" && \
 apk add --allow-untrusted /tmp/luci-app-dashboard.apk && \
 rm -f /tmp/luci-app-dashboard.apk
 ```
@@ -19,7 +19,7 @@ rm -f /tmp/luci-app-dashboard.apk
 ### For OpenWrt v24.10.5 or older (.ipk)
 
 ```bash
-opkg update && \wget --no-check-certificate -O /tmp/luci-app-dashboard.ipk "https://github.com/OppsError404/luci-app-dashboard/releases/download/v2.0.0-r7/luci-app-dashboard_2.0.0-r7.ipk" && \
+opkg update && \wget --no-check-certificate -O /tmp/luci-app-dashboard.ipk "https://github.com/OppsError404/luci-app-dashboard/releases/download/v2.0.0-r8/luci-app-dashboard_2.0.0-r8.ipk" && \
 opkg install /tmp/luci-app-dashboard.ipk && \
 rm -f /tmp/luci-app-dashboard.ipk
 ```
@@ -56,8 +56,8 @@ opkg remove luci-app-dashboard
 ### vnStat Backup
 
 - Automated 12-hour scheduled backups to persistent flash storage
-- Instant backup/restore via web UI or CLI
-- Compressed gzip storage to minimize flash wear
+- On-demand backup and restore via web UI or CLI
+- Compressed gzip backups to save flash space
 - Persistent timestamp tracking across reboots
 - Global CLI commands: `vnstat_backup` and `vnstat_restore`
 
@@ -99,7 +99,7 @@ Edit `/etc/config/dashboard`:
 config dashboard 'settings'
     option vnstat   '1'     # Show vnStat traffic card (0/1)
     option vnstat_db '0'    # Enable automatic vnStat DB backups (0/1)
-    option multi_core '1'   # Manaually enable/disable per core graph (0/1)
+    option multi_core '1'   # Show per-core CPU graphs (0/1)
 ```
 
 Apply changes:
@@ -112,47 +112,49 @@ Apply changes:
 
 ## Dependencies
 
-### Required
+These are the dependencies declared by the current source tree. The package manager resolves dependencies for the release you install.
 
-| Package | Required | Notes |
-|---------|----------|-------|
-| `luci-base` | Yes | LuCI framework |
-| `lua` | Yes | Lua runtime |
-| `luci-lib-nixio` | Yes | Nixio library for filesystem operations |
-| `cgi-io` | Yes | CGI file upload helper |
-| `libubus-lua` | Yes | ubus LuaAPI |
-| `libuci-lua` | Yes | UCI configuration API |
+### Required packages
 
-### Optional
+| Package | Purpose |
+|---------|---------|
+| `luci-base` | LuCI web framework and JavaScript APIs |
+| `cgi-io` | Web upload and download of vnStat backups |
+| `rpcd-mod-file` | File-operation support in rpcd |
+| `rpcd-mod-iwinfo` | Wi-Fi interface and client information |
+| `rpcd-mod-ucode` | Loads the dashboard's ucode RPC plugin |
+| `ucode` | Runs the collector, RPC backend, and service helpers |
+| `ucode-mod-fs` | Filesystem access for collection, caching, and backups |
+| `ucode-mod-ubus` | Access to OpenWrt services over ubus |
+| `ucode-mod-uci` | Reads and writes OpenWrt configuration |
+| `ucode-mod-math` | Calculations for metrics and reachability checks |
 
-| Package | Required | Notes |
-|---------|----------|-------|
-| `vnstat2` | No | Enables traffic statistics |
+### Optional packages
 
-### Frontend (CDN)
+| Package | Purpose |
+|---------|---------|
+| `vnstat2` | Traffic history and vnStat database backup/restore. The dashboard works without it. |
 
-- Chart.js 3.x
-- Font Awesome 6.5
+Chart.js 4.4.7 and the SVG icons are bundled. No frontend CDN is required.
 
 ---
 
-## URLs
+## LuCI URLs
 
-```
-/cgi-bin/luci/admin/services/dashboard
-/cgi-bin/luci/admin/services/vnstat_backup
-/cgi-bin/luci/admin/status/dashboard          (JSON API)
-/cgi-bin/luci/admin/status/dashboard/force    (force cache clear)
-```
+| Page | Path |
+|------|------|
+| Dashboard | `/cgi-bin/luci/admin/dashboard` |
+| vnStat Backup (with `vnstat2`) | `/cgi-bin/luci/admin/status/vnstat2/backup` |
+
+Dashboard data and force-refresh requests use the authenticated `dashboard` ubus object via LuCI.
 
 ---
 
 ## Notes
 
-- vnstatd must be running for traffic stats to accumulate.
-- vnStat DB backup requires vnstat2 to be installed and running.
-- All cache files live in /tmp and reset on reboot.
-- Backup files stored in /etc/vnstat/backup/ persist across reboots.
+- `vnstatd` must be running for traffic statistics to accumulate.
+- Dashboard caches live in `/tmp` and reset on reboot.
+- The saved backup at `/etc/vnstat/backup/vnstat.db.gz` persists across reboots.
 
 ---
 
